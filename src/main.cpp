@@ -13,17 +13,24 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "menu.hpp"
+#include "music_room_polygons.hpp"
 #include "japanese.hpp"
 #include "opening.hpp"
+#include "zunsoft_opening.hpp"
+#include "frame_pacing.hpp"
 #include "host_perf.hpp"
 #include "hiscore.hpp"
 #include "score_animation.hpp"
@@ -32,6 +39,7 @@
 #include "encounter_scene.hpp"
 #include "title_demo.hpp"
 #include "ending_surface.hpp"
+#include "english_story.hpp"
 #include "native_score_store.hpp"
 #include "replay_session.hpp"
 #include "replay_menu.hpp"
@@ -40,6 +48,9 @@
 #include "shot_input.hpp"
 #include "settings.hpp"
 #include "practice_menu.hpp"
+#include "practice_panel.hpp"
+#include "practice_tools_panel.hpp"
+#include <tuple>
 #include "practice_session.hpp"
 #include "practice_targets.hpp"
 #include "practice_music.hpp"
@@ -52,6 +63,10 @@
 #include <set>
 
 namespace fs = std::filesystem;
+std::uint64_t host_us(){
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+std::uint64_t host_ms(){return host_us()/1000;}
 struct Viewport { int x, y, w, h; };
 Viewport fit(int w, int h, bool crt) {
     if(w <= 0 || h <= 0) return {0, 0, 0, 0};
@@ -122,6 +137,12 @@ void verify_chinese_manifest(const fs::path &root,std::string_view payload){
     }
 }
 struct Frame { int w, h; std::vector<std::uint32_t> pixels; };
+struct ZunSoftAssets {
+    std::vector<std::uint8_t> logo;
+    std::array<std::uint32_t,16> palette;
+    soew::StageSprites cels;
+    std::vector<std::byte> song,effects;
+};
 Frame load(const fs::path &root, const char *name, bool external, const th03::assets::Palette16Rgb4 *override_palette=nullptr) {
     auto image = th03::assets::decode_pi(read(root / name));
     if(!image) throw std::runtime_error("PI decode failed: " + std::string(name));
@@ -159,6 +180,9 @@ void dump(const Frame &frame, const fs::path &path) {
     if(!stream) throw std::runtime_error("Dump write failed");
 }
 void jp_text(Frame &frame,std::wstring_view text,int x,int y,std::uint32_t color) {
+#ifdef __EMSCRIPTEN__
+    browser_paint_cells(frame.pixels.data(),frame.w,frame.h,text,x,y,color);
+#else
     // Fixed 8/16px cells, monochrome GDI glyphs. NOT a PC98 ROM font.
     const auto dc=CreateCompatibleDC(nullptr);
     if(!dc)throw std::runtime_error("Japanese text DC failed");
@@ -174,6 +198,7 @@ void jp_text(Frame &frame,std::wstring_view text,int x,int y,std::uint32_t color
     for(wchar_t c:text){const int width=jp::cell_width(std::wstring_view(&c,1));RECT clip{x,y,x+width,y+16};ExtTextOutW(dc,x,y,ETO_CLIPPED,&clip,&c,1,nullptr);x+=width;}
     GdiFlush();std::copy_n(static_cast<std::uint32_t*>(bits),frame.pixels.size(),frame.pixels.begin());
     SelectObject(dc,old_font);SelectObject(dc,old_bitmap);DeleteObject(font);DeleteObject(bitmap);DeleteDC(dc);
+#endif
 }
 bool chinese_display(soew::Language lang){
     return lang==soew::Language::ChineseSimplified||lang==soew::Language::ChineseTraditional;
@@ -201,6 +226,17 @@ int display_text_width(std::wstring_view text,soew::Language lang){
     }
     return width;
 }
+#ifdef __EMSCRIPTEN__
+class ChineseFont {
+    bool traditional_;
+public:
+    explicit ChineseFont(bool traditional):traditional_(traditional){}
+    bool supports(std::wstring_view scalar){return browser_glyph_available(scalar,traditional_?2:1);}
+    void paint(Frame &f,std::wstring_view text,int x,int y,std::uint32_t color){
+        browser_paint_cells(f.pixels.data(),f.w,f.h,text,x,y,color,traditional_?2:1);
+    }
+};
+#else
 // Probe actual installed faces, then cache each glyph as a 16-pixel cell mask.
 class ChineseFont {
     struct Face {HFONT font;std::vector<unsigned char> cmap;};
@@ -332,10 +368,43 @@ public:
                 if(glyph.rows[row]&(1u<<col))frame.pixels[(y+row)*frame.w+x+col]=color;
     }
 };
+#endif
 ChineseFont& chinese_font(soew::Language lang){
     if(lang==soew::Language::ChineseTraditional){static ChineseFont hant(true);return hant;}
     static ChineseFont hans(false);return hans;
 }
+#ifndef __EMSCRIPTEN__
+void export_web_glyphs(const fs::path &repertoire,const fs::path &output){
+    auto bytes=read(repertoire);
+    if(bytes.size()%sizeof(std::uint32_t))throw std::runtime_error("Invalid web glyph repertoire");
+    std::ofstream atlas(output,std::ios::binary);
+    atlas.write("SOEWGDF1",8);
+    Frame cell{16,16,std::vector<std::uint32_t>(256)};
+    for(std::size_t i=0;i<bytes.size();i+=sizeof(std::uint32_t)){
+        std::uint32_t cp;
+        std::memcpy(&cp,bytes.data()+i,sizeof(cp));
+        const auto scalar=cp<0x10000?std::wstring(1,wchar_t(cp)):
+            std::wstring{wchar_t(0xd800+((cp-0x10000)>>10)),wchar_t(0xdc00+((cp-0x10000)&1023))};
+        atlas.write(reinterpret_cast<const char *>(&cp),sizeof(cp));
+        for(const auto lang:{soew::Language::Japanese,soew::Language::ChineseSimplified,soew::Language::ChineseTraditional}){
+            std::fill(cell.pixels.begin(),cell.pixels.end(),0u);
+            bool present=true;
+            if(chinese_display(lang)){
+                auto &font=chinese_font(lang);
+                present=font.supports(scalar);
+                font.paint(cell,scalar,0,0,0xffffff);
+            }else jp_text(cell,scalar,0,0,0xffffff);
+            atlas.put(char(present));
+            for(int row=0;row<16;++row){
+                std::uint16_t mask=0;
+                for(int col=0;col<16;++col)if(cell.pixels[row*16+col])mask|=1u<<col;
+                atlas.write(reinterpret_cast<const char *>(&mask),sizeof(mask));
+            }
+        }
+    }
+    if(!atlas)throw std::runtime_error("Cannot write web glyph atlas");
+}
+#endif
 void display_text(Frame &frame,std::wstring_view text,int x,int y,std::uint32_t color,soew::Language lang,int max_width=640){
     if(!chinese_display(lang)){jp_text(frame,text,x,y,color);return;}
     auto &font=chinese_font(lang);
@@ -347,20 +416,58 @@ void display_text(Frame &frame,std::wstring_view text,int x,int y,std::uint32_t 
         text.remove_prefix(scalar.size());
     }
 }
-// Development diagnostics occupy only the original HUD's blank rows 7..14.
-void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optional<soew::PracticeSession> &session,
-                     bool show_details,soew::Language preferred_language){
+void draw_practice_grip(Frame &frame,soew::PracticeBounds b,std::uint32_t color){
+    for(int i=0;i<3;++i)
+        for(int y=b.top+5;y<b.top+7;++y)
+            std::fill_n(frame.pixels.begin()+y*frame.w+b.right-20+i*5,2,color);
+}
+void dim_practice_overlay(Frame &frame,soew::PracticeBounds b,unsigned shift=1){
+    for(int y=b.top;y<b.bottom;++y)for(int x=b.left;x<b.right;++x){
+        auto &pixel=frame.pixels[y*frame.w+x];pixel=(pixel&(shift==1?0xfefefeu:0xfcfcfcu))>>shift;
+    }
+}
+constexpr std::array<std::wstring_view,soew::PracticeAssist::rows> practice_tool_keys={L"F1",L"F2",L"F3",L"F4",L"F5",L"F6",L"F7",L"U",L"Tab"};
+std::wstring practice_tool_label(int row,bool on,soew::Language lang){
+    std::wstring label=on?L"[":L" ";label+=practice_tool_keys[row];label+=L": ";
+    label+=soew::practice_tool_labels[row](lang);if(on)label+=L"]";
+    return label;
+}
+void draw_practice_assist(Frame &frame,const soew::PracticeAssist &assist,soew::Language lang){
+    using A=soew::PracticeAssist;
+    constexpr int height=A::rows*A::pitch;
+    static std::optional<std::tuple<soew::Language,std::uint8_t,bool>> last;
+    static Frame text{A::width,height,std::vector<std::uint32_t>(A::width*height)};
+    const auto state=std::tuple{lang,assist.tools,assist.info};
+    if(last!=state){
+        std::fill(text.pixels.begin(),text.pixels.end(),0u);
+        for(int i=0;i<A::rows;++i){
+            const bool on=assist.active_row(i);
+            display_text(text,practice_tool_label(i,on,lang),5,i*A::pitch+1,on?0x66ff88:0xffffff,lang,A::width-10);
+        }
+        last=state;
+    }
+    const auto b=assist.window.bounds(A::base);
+    dim_practice_overlay(frame,b);
+    for(int row=0;row<height;++row)for(int col=0;col<A::width;++col)
+        if(const auto glyph=text.pixels[row*A::width+col])frame.pixels[(b.top+A::header+row)*frame.w+b.left+col]=glyph;
+    draw_practice_grip(frame,b,0xaaaaaa);
+}
+struct InfoPanelLayout {
+    int top,bottom;
+    bool player_details;
+};
+void draw_info_panel(Frame &frame,const soew::EncounterScene &s,const std::optional<soew::PracticeSession> &session,
+                     InfoPanelLayout layout,soew::Language language){
     const auto encounter=soew::encounter_info(s);
-    // Keep the existing replay scene language for Japanese/English; Chinese is display-only.
-    const auto language=soew::gameplay_display_language(preferred_language,s.language);
     const auto tr=[&](const wchar_t *ja,const wchar_t *en,const wchar_t *hans,const wchar_t *hant){
         return soew::localized(language,ja,en,hans,hant);
     };
     const auto info_label=[&](std::wstring_view key){return soew::encounter_info_text(key,language);};
-    if(!show_details&&!encounter.active)return;
-    constexpr int side=128,bar_width=120,line_pitch=10;
+    if(!layout.player_details&&!encounter.active)return;
+    constexpr int side=128,bar_width=128,main_bar_height=10,line_pitch=10;
+    const int height=layout.bottom-layout.top;
     const auto dc=CreateCompatibleDC(nullptr);if(!dc)throw std::runtime_error("Info DC failed");
-    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=side;info.bmiHeader.biHeight=-side;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=side;info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
     void *bits=nullptr;auto bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
     const auto charset=language==soew::Language::ChineseSimplified?GB2312_CHARSET:
         language==soew::Language::ChineseTraditional?CHINESEBIG5_CHARSET:SHIFTJIS_CHARSET;
@@ -368,10 +475,10 @@ void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optio
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,FIXED_PITCH,tr(L"MS Gothic",L"MS Gothic",L"SimSun",L"PMingLiU"));
     if(!bitmap||!font){if(bitmap)DeleteObject(bitmap);if(font)DeleteObject(font);DeleteDC(dc);throw std::runtime_error("Info bitmap failed");}
     auto oldbmp=SelectObject(dc,bitmap);auto oldfont=SelectObject(dc,font);auto *pixels=static_cast<std::uint32_t*>(bits);
-    std::fill_n(pixels,side*side,0u);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(180,220,255));
-    const auto text=[&](std::wstring_view value,int left,int top,int width){
-        RECT r{left,top,left+width,std::min(top+line_pitch,side)};
-        DrawTextW(dc,value.data(),int(value.size()),&r,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    std::fill_n(pixels,side*height,0u);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(180,220,255));
+    const auto text=[&](std::wstring_view value,int left,int top,int width,UINT align=DT_LEFT){
+        RECT r{left,top,left+width,std::min(top+line_pitch,height)};
+        DrawTextW(dc,value.data(),int(value.size()),&r,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS|align);
     };
     int y=0;
     const auto line=[&](std::wstring_view value){text(value,1,y,126);y+=line_pitch;};
@@ -379,7 +486,8 @@ void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optio
     struct Bar {int left,top,width,height;unsigned current,max;bool segmented=false;};
     std::array<Bar,5> bars{};
     unsigned bar_count=0;
-    if(show_details){
+    const auto health_bar=soew::encounter_health_bar(s,encounter);
+    if(layout.player_details){
         line(tr(L"ランク ",L"RANK ",L"动态等级 ",L"動態等級 ")+std::to_wstring(s.life.playperf));
         line(tr(L"パワー ",L"PWR ",L"火力 ",L"火力 ")+std::to_wstring(s.pickups.power)+L"  Lv "+std::to_wstring(s.pickups.level()));
         line(tr(L"フレーム ",L"FRAME ",L"帧数 ",L"幀數 ")+std::to_wstring(s.ticks));
@@ -388,21 +496,18 @@ void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optio
     if(encounter.active){
         std::wstring title(info_label(encounter.label));
         if(encounter.phases>1)title+=L" P"+ratio(encounter.phase+1,encounter.phases);
-        line(title);
-        if(encounter.has_health){
-            line(L"HP "+ratio(encounter.health,encounter.max_health));
-            if(encounter.phase_cut_count){
-                int left=0;
-                for(unsigned i=0;i<=encounter.phase_cut_count;++i){
-                    const int right=i==encounter.phase_cut_count?bar_width:int(bar_width*encounter.phase_cuts[i]/encounter.total_max_health);
-                    text(L"P"+std::to_wstring(encounter.phases-i),1+(left+right-12)/2,y,14);
-                    left=right;
-                }
-                y+=line_pitch;
-            }
-            bars[bar_count++]={0,y,bar_width,6,encounter.total_health,encounter.total_max_health,true};y+=8;
+        const auto remaining=soew::encounter_clock(s,encounter);
+        const auto clock=soew::encounter_countdown(remaining);
+        const int clock_left=bar_width-int(clock.size())*6-3;
+        text(title,1,y,clock_left-3);
+        text(clock,clock_left,y,bar_width-clock_left,DT_RIGHT);
+        y+=line_pitch;
+        if(health_bar.max_health){
+            bars[bar_count++]={0,y,bar_width,main_bar_height,health_bar.health,health_bar.max_health,true};
+            y+=main_bar_height+(encounter.target_count<3?1:0);
+            line(L"HP "+ratio(health_bar.health,health_bar.max_health));
         }
-        const bool show_protection=show_details&&encounter.protection.kind!=soew::EncounterProtectionKind::None;
+        const bool show_protection=encounter.protection.kind!=soew::EncounterProtectionKind::None;
         if(encounter.dying)line(tr(L"退場中",L"RETIRING",L"退场中",L"退場中"));
         else{
             const std::wstring_view status=encounter.status;
@@ -415,11 +520,11 @@ void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optio
             }
         }
         if(encounter.pending)line(tr(L"撃破判定待ち",L"DAMAGE GATE WAIT",L"等待击破判定",L"等待擊破判定"));
-        if(encounter.has_timeout){
-            const auto unit=soew::encounter_timer_unit(encounter.timeout_unit,language);
-            line(tr(L"残り ",L"TIME ",L"剩余 ",L"剩餘 ")+std::to_wstring(encounter.timeout)+L" "+std::wstring(unit)+(encounter.timeout_pending?L" *":L""));
-            if(encounter.timeout_pending)line(tr(L"時間切れ判定待ち",L"TIME GATE WAIT",L"等待超时判定",L"等待超時判定"));
-        }else if(encounter.has_health&&!encounter.dying)line(tr(L"残り --",L"TIME --",L"剩余 --",L"剩餘 --"));
+        if(remaining.frames){
+            line(std::wstring(tr(L"残り ",L"TIME ",L"剩余 ",L"剩餘 "))+(remaining.estimated?L"~":L"")+
+                std::to_wstring(remaining.frames)+tr(L" フレーム",L" frames",L" 逻辑帧",L" 邏輯幀"));
+        }else if(encounter.timeout_pending)line(tr(L"時間切れ判定待ち",L"TIME GATE WAIT",L"等待超时判定",L"等待超時判定"));
+        else if(encounter.has_health&&!encounter.dying)line(tr(L"残り --",L"TIME --",L"剩余 --",L"剩餘 --"));
         // Shields and paired actors have their own meters, not segments of the boss bar.
         for(unsigned i=0;i<encounter.target_count;++i){
             const auto &target=encounter.targets[i];
@@ -435,14 +540,20 @@ void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optio
         const int fill=bar.current?std::max(1,scale(bar.current)):0;
         for(int x=0;x<bar.width;++x){
             std::uint32_t color=x<fill?0x0000d8ffu:0x00303030u;
-            if(bar.segmented)for(unsigned cut=0;cut<encounter.phase_cut_count;++cut)
-                if(x==scale(encounter.phase_cuts[cut]))color=x<fill?0x00ffffffu:0x00707070u;
-            for(int row=bar.top;row<bar.top+bar.height&&row<side;++row)pixels[row*side+bar.left+x]=color;
+            if(bar.segmented)for(unsigned cut=0;cut<health_bar.cut_count;++cut)
+                if(x==scale(health_bar.cuts[cut]))color=x<fill?0x00ffffffu:0x00707070u;
+            for(int row=bar.top;row<bar.top+bar.height&&row<height;++row)pixels[row*side+bar.left+x]=color;
         }
     }
-    for(int row=0;row<side;++row)std::copy_n(pixels+row*side,side,frame.pixels.begin()+(112+row)*640+448);
+    for(int row=0;row<height;++row)std::copy_n(pixels+row*side,side,frame.pixels.begin()+(layout.top+row)*640+soew::original_hud::left);
     SelectObject(dc,oldfont);SelectObject(dc,oldbmp);DeleteObject(font);DeleteObject(bitmap);DeleteDC(dc);
 }
+// Solo diagnostics occupy the original HUD's blank rows 7..14.
+void draw_debug_info(Frame &frame,const soew::EncounterScene &s,const std::optional<soew::PracticeSession> &session,
+                     bool show_details,soew::Language language){
+    draw_info_panel(frame,s,session,{112,240,show_details},language);
+}
+
 void rounded_box(Frame &frame,int left,int top,int right,int bottom,std::uint32_t color) {
     constexpr int radius=8;
     for(int y=top;y<=bottom;++y)for(int x=left;x<=right;++x){
@@ -450,7 +561,11 @@ void rounded_box(Frame &frame,int left,int top,int right,int bottom,std::uint32_
         if(x>=0&&x<640&&y>=0&&y<400&&(x-cx)*(x-cx)+(y-cy)*(y-cy)<=radius*radius)frame.pixels[y*640+x]=color;
     }
 }
-void compose_shots(Frame &frame,const std::array<Frame,3> &portraits,const th03::assets::BfntSheet &,const Menu &menu,std::uint32_t selected_color,std::uint32_t unselected_color) {
+void shot_box(Frame &frame,int left,int top,int right,int bottom,std::uint32_t color){
+    rounded_box(frame,left+8,top+8,right+8,bottom+8,color);
+    rounded_box(frame,left,top,right,bottom,0);
+}
+void compose_shots(Frame &frame,const std::array<Frame,3> &portraits,const Menu &menu,std::uint32_t selected_color,std::uint32_t unselected_color) {
     const auto lang=menu.language;
     const bool en=lang==soew::Language::English;
     const auto put=[&](std::wstring_view line,int x,int y,std::uint32_t color,int width=640){display_text(frame,line,x,y,color,lang,width);};
@@ -469,15 +584,13 @@ void compose_shots(Frame &frame,const std::array<Frame,3> &portraits,const th03:
     for(int i=0;i<3;++i) {
         const int x=i==0?16:i==1?224:432,y=i==1?136:296;
         const auto color=menu.shot==i?selected_color:unselected_color;
-        rounded_box(frame,x+8,y+8,x+200,y+72,color);
-        rounded_box(frame,x,y,x+192,y+64,0);
+        shot_box(frame,x,y,x+192,y+64,color);
         for(int row=0;row<3;++row)put(chinese_display(lang)?std::wstring_view(soew::text::shot_description[i][row](lang)):descriptions[i][row],x+8,y+8+row*16,color,176);
     }
-    rounded_box(frame,136,24,520,56,selected_color);
-    rounded_box(frame,128,16,512,48,0);
+    shot_box(frame,128,16,512,48,selected_color);
     put(chinese_display(lang)?std::wstring_view(soew::localized(lang,L"",L"",L"请选择灵梦的战斗方式",L"請選擇靈夢的戰鬥方式")):en?jp::choose_en:jp::choose,144,24,selected_color,368);
     if(menu.extra_mode){
-        rounded_box(frame,24,56,632,104,selected_color);rounded_box(frame,16,48,624,96,0);
+        shot_box(frame,16,48,624,96,selected_color);
         if(chinese_display(lang)){
             put(soew::localized(lang,L"",L"",L"额外关卡的难度与初始资源固定。",L"額外關卡的難度與初始資源固定。"),32,56,0xffffff,592);
             put(soew::localized(lang,L"",L"",L"额外难度，三条命，一次灵击。",L"額外難度，三條命，一次靈擊。"),32,72,0xffffff,592);
@@ -503,15 +616,13 @@ void compose_options(Frame &frame,const th03::assets::BfntSheet &font,const Menu
         display_text(frame,text,x+2,y+2,0,language);
         display_text(frame,text,x,y,color,language);
     };
-    const std::wstring_view title=t::options_title(language);
-    draw(title,320-width(title)/2,180,yellow);
     for(unsigned row=0;row<Menu::option_rows.size();++row)for(unsigned column=0;column<Menu::option_rows[row].size();++column){
         const auto item=Menu::option_rows[row][column];
         if(item==Menu::Option::Empty)continue;
         const auto color=menu.option()==item?white:yellow;
-        const int x=24+int(column)*312,y=204+int(row)*22;
+        const int x=24+int(column)*312,y=204+int(row)*19;
         const auto label=t::option_labels[static_cast<unsigned>(item)](language);
-        if(!Menu::option_count(item,menu.chinese_available)){draw(label,x+(280-width(label))/2,y,color);continue;}
+        if(!Menu::option_count(item)){draw(label,x+(280-width(label))/2,y,color);continue;}
         const auto value=t::option_value(language,item,menu.option_value(item));
         draw(label,x,y,color);
         draw(value,x+280-width(value),y,color);
@@ -520,7 +631,6 @@ void compose_options(Frame &frame,const th03::assets::BfntSheet &font,const Menu
     if(!warning.empty())hint(soew::settings_warning_text(language,warning),380,white);
     else if(menu.option()==Menu::Option::Music)hint(t::options_music_hint(language),380,yellow);
     else if(menu.option()==Menu::Option::Effects)hint(t::options_effects_hint(language),380,yellow);
-    else if(menu.option()==Menu::Option::Language&&language!=menu.language_preference)hint(t::options_language_unavailable(language),380,yellow);
 }
 void compose_frontend(Frame &frame,const th03::assets::BfntSheet &font,const Menu &menu) {
     draw_menu(frame.pixels,font,menu);
@@ -712,14 +822,6 @@ void compose_transition(Frame &frame,const soew::EncounterScene &s,const th03::a
         else if(extra_bonus)compose_clear_bonus(frame,font,s.extra_settlement.bonus,zh?(hans?o::extra_labels_hans:o::extra_labels_hant):en?extra_en:o::extra_labels,7,lang);
     }
     if(phase==P::Leave||phase==P::Entry)compose_curtain(frame,font,phase==P::Entry,s.transition.frame);
-    if(s.dialogue.phase==soew::StageDialogue::Phase::IntroAppearance){
-        const auto amount=soew::StageDialogue::appearance_white_mix(unsigned(s.stage),s.dialogue.current,s.appearance_frame,s.reduced_effects);
-        if(amount)for(int y=16;y<384;++y)for(int x=32;x<416;++x){
-            auto &v=frame.pixels[y*640+x];std::uint32_t c=0;
-            for(unsigned shift:{0u,8u,16u})c|=((((v>>shift)&255)*(255-amount)+255*amount)/255)<<shift;
-            v=c;
-        }
-    }
     if(phase==P::Battle&&!s.dialogue.active()&&!s.life.game_over&&!s.preboss_started&&!s.transition.boss_music_frame&&s.transition.opening_caption&&s.ticks<o::opening_frames){
         constexpr int title_y=o::stage_row*o::cell_h;
         if(zh){
@@ -749,11 +851,18 @@ void compose_transition(Frame &frame,const soew::EncounterScene &s,const th03::a
     if(phase==P::LoadWait||phase==P::Ready){for(int y=16;y<384;++y)std::fill(frame.pixels.begin()+y*640+32,frame.pixels.begin()+y*640+416,0);}
 }
 void compose_dialogue_text(Frame &frame,const soew::EncounterScene &scene,
-                           soew::Language viewer=soew::Language::Japanese,const soew::ChineseDisplayPack *pack=nullptr){
+                           soew::Language viewer=soew::Language::Japanese,const soew::ChineseDisplayPack *pack=nullptr,
+                           bool wiki_english=false){
     if(scene.stage==4&&scene.mima_delay)return; // The cursor has advanced, but the next box is not visible yet.
     const auto &d=scene.dialogue;if(d.phase!=soew::StageDialogue::Phase::Text&&d.phase!=soew::StageDialogue::Phase::KeyDelay)return;
     for(unsigned line=0;line<2;++line){
         const unsigned n=d.reveal.bytes(line);
+        if(wiki_english&&viewer==soew::Language::English){
+            const auto label=soew::english_story::stages.at(d.stage_id)[d.current][line];
+            const auto expanded=soew::expand_continues(label,d.continues_used);
+            jp_text(frame,soew::wide_utf8(std::string_view(expanded).substr(0,n)),112,336+int(line*16),0xffffff);
+            continue;
+        }
         if(pack&&soew::is_chinese(viewer)){
             const auto record=d.current*2+line;
             const auto label=pack->line(viewer,soew::locale_text_assets.at(d.stage_id),record);
@@ -769,19 +878,82 @@ void compose_dialogue_text(Frame &frame,const soew::EncounterScene &scene,
         if(end)jp_text(frame,cp932(std::string_view(reinterpret_cast<const char*>(raw.data()),end)),112,336+int(line*16),0xffffff);
     }
 }
+unsigned test_english_dialogue(){
+    auto scene=std::make_unique<soew::EncounterScene>();
+    auto &d=scene->dialogue;
+    d.phase=soew::StageDialogue::Phase::KeyDelay;
+    d.reveal.cursor=72;
+    const auto blank=[] {return Frame{640,400,std::vector<std::uint32_t>(640*400)};};
+    unsigned checks=0;
+    const auto sample=[&](std::wstring_view first,std::wstring_view second){
+        auto actual=blank(),expected=blank();
+        compose_dialogue_text(actual,*scene,soew::Language::English,nullptr,true);
+        jp_text(expected,first,112,336,0xffffff);
+        if(!second.empty())jp_text(expected,second,112,352,0xffffff);
+        if(actual.pixels!=expected.pixels)throw std::runtime_error("English Wiki dialogue render failed");
+        ++checks;
+    };
+    sample(L"Reimu: That... was a LOT of ghosts.",L"");
+    d.stage_id=3;d.current=42;d.continues_used=12;
+    sample(L"Marisa: You've continued",L"12 times already!!");
+    d.reveal.cursor=6;sample(L"Marisa",L"");
+    return checks;
+}
 using MusicRoomText = std::array<std::array<std::wstring,20>,15>;
-Frame music_frame(const Frame &background,const Menu &menu,const MusicRoomText &comments,const std::array<std::uint32_t,16> &palette,const soew::ChineseDisplayPack *pack,bool audio_active=false,bool midi_mode=false){
+using WikiMusicRoomText = std::array<std::array<std::wstring,39>,15>;
+constexpr int music_comment_window=19;
+int music_comment_max_scroll(const WikiMusicRoomText &wiki,int track){
+    const auto &rows=wiki[track];
+    auto last=rows.size()-1;
+    while(last>music_comment_window&&rows[last].empty())--last;
+    return int(last)-music_comment_window;
+}
+WikiMusicRoomText load_wiki_music(const fs::path &path){
+    std::ifstream input(path,std::ios::binary);
+    WikiMusicRoomText result;
+    std::string line;
+    for(auto &track:result)for(auto &row:track){
+        if(!std::getline(input,line))throw std::runtime_error("Incomplete Wiki music room text");
+        row=soew::wide_utf8(line);
+    }
+    if(std::getline(input,line))throw std::runtime_error("Unexpected Wiki music room text");
+    return result;
+}
+void paint_music_text(Frame &frame,const Menu &menu,const MusicRoomText &comments,const WikiMusicRoomText *wiki,int scroll,const std::array<std::uint32_t,16> &palette,const soew::ChineseDisplayPack *pack,bool audio_active,bool midi_mode,bool akyu_available,bool akyu_mode){
     const auto lang=menu.language;
     const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
-    Frame frame=background;
-    const auto put=[&](std::wstring_view text,int x,int y,std::uint32_t color,int width=640){display_text(frame,text,x,y,color,lang,width);};
+    const auto put=[&](std::wstring_view text,int x,int y,std::uint32_t color,int width=640){display_text(frame,fit_display_text(text,std::min(width,640-x),lang),x,y,color,lang,width);};
     for(int i=0;i<15;++i){
-        const auto label=L"NO."+std::to_wstring(i+1)+std::wstring(i<9?L"    ":L"   ")+std::wstring(soew::music_title(i,lang));
+        auto title=wiki?std::wstring_view((*wiki)[i][0]):soew::music_title(i,lang);
+        constexpr std::wstring_view long_title=L"Record of the Sealing of an Oriental Demon ~ ";
+        if(title.starts_with(long_title))title.remove_prefix(long_title.size());
+        const auto label=L"NO."+std::to_wstring(i+1)+std::wstring(i<9?L"    ":L"   ")+std::wstring(title);
         put(label,16,96+i*16,palette[menu.music_selected==i?15:3],288);
     }
     put(tr(L"　　　　戻る",L"         Quit",L"　　　　返回",L"　　　　返回"),16,352,palette[menu.music_selected==16?15:3]);
     const auto track=menu.music_comment;
-    if(pack&&soew::is_chinese(lang)){
+    if(wiki){
+        const auto &entry=(*wiki)[track];
+        const auto title=L"No. "+std::to_wstring(track+1)+L"   "+entry[0];
+        const auto first=fit_display_text(title,464,lang);
+        if(first.size()!=title.size()){
+            const auto cut=first.find_last_of(L' ');
+            put(first.substr(0,cut),160,48,palette[15],464);
+            put(std::wstring_view(title).substr(cut+1),160,64,palette[15],464);
+        }else put(title,160,64,palette[15],464);
+        const auto maximum=music_comment_max_scroll(*wiki,track);
+        scroll=std::min(scroll,maximum);
+        for(int row=0;row<music_comment_window;++row)put(entry[scroll+row+1],304,80+row*16,palette[13],328);
+        if(maximum){
+            constexpr int height=music_comment_window*16;
+            const int thumb=height*music_comment_window/(music_comment_window+maximum);
+            const int top=(height-thumb)*scroll/maximum;
+            for(int row=0;row<height;++row){
+                auto *pixel=frame.pixels.data()+(80+row)*640+636;
+                std::fill_n(pixel,2,row>=top&&row<top+thumb?palette[13]:palette[3]);
+            }
+        }
+    }else if(pack&&soew::is_chinese(lang)){
         const auto line=[&](std::size_t row){return soew::wide_utf8(pack->line(lang,"MUSIC.TXT",std::size_t(track)*20+row));};
         put(line(0),160,64,palette[15],320);
         for(int row=1;row<20;++row)put(line(row),304,80+(row-1)*16,palette[13],320);
@@ -794,9 +966,12 @@ Frame music_frame(const Frame &background,const Menu &menu,const MusicRoomText &
             jp_text(frame,lang==soew::Language::English&&en_label?std::wstring_view(en_label):std::wstring_view(line),304,80+(row-1)*16,palette[13]);
         }
     }
-    put(midi_mode?tr(L"MIDI音源・F5でFM切替",L"MIDI audio | F5: change to FM",L"MIDI 音源 | F5：切换到 FM",L"MIDI 音源 | F5：切換到 FM"):tr(L"FM音源・F5でMIDI切替",L"FM audio | F5: change to MIDI",L"FM 音源 | F5：切换到 MIDI",L"FM 音源 | F5：切換到 MIDI"),16,384,0xffffff,288);
+    const auto source=akyu_mode?tr(L"幺樂団の歴史・F5でFM",L"Akyu's Untouched Score | F5: FM",L"幺乐团的历史 | F5：FM",L"幺樂團的歷史 | F5：FM"):
+        midi_mode&&akyu_available?tr(L"MIDI音源・F5で幺樂団",L"MIDI audio | F5: Akyu",L"MIDI 音源 | F5：幺乐团",L"MIDI 音源 | F5：幺樂團"):
+        midi_mode?tr(L"MIDI音源・F5でFM切替",L"MIDI audio | F5: change to FM",L"MIDI 音源 | F5：切换到 FM",L"MIDI 音源 | F5：切換到 FM"):
+        tr(L"FM音源・F5でMIDI切替",L"FM audio | F5: change to MIDI",L"FM 音源 | F5：切换到 MIDI",L"FM 音源 | F5：切換到 MIDI");
+    put(source,16,384,0xffffff,288);
     put(audio_active?tr(L"F4で選択曲試聴・同じ曲で停止",L"F4: play track / stop current track",L"F4：试听所选曲目／再次按下停止",L"F4：試聽所選曲目／再次按下停止"):tr(L"F4で選択曲試聴・初期は無音",L"F4: play selected track",L"F4：试听所选曲目",L"F4：試聽所選曲目"),304,384,0xffffff,320);
-    return frame;
 }
 unsigned test_chinese_ascii(){
     using soew::Language;
@@ -829,6 +1004,45 @@ unsigned test_chinese_ascii(){
     check(fit_display_text(mixed,143,hant)==L"NO.10 ＜戀色 Magi");
     return checks;
 }
+unsigned test_chinese_ending(){
+    using namespace soew;
+    using K=EndingEventKind;
+    using D=EndingDrawStep::Kind;
+    unsigned checks=0;
+    for(const auto lang:{Language::Japanese,Language::English,Language::ChineseSimplified,Language::ChineseTraditional}){
+        const std::string_view zh=lang==Language::ChineseTraditional?"結局":"结局";
+        const std::string_view label=lang==Language::English?english_story::bad.front():zh;
+        for(const bool with_story:{false,true}){
+            EndingSurfaceHooks hooks;
+            hooks.read_asset=[](std::string_view asset){
+                const int rows=asset=="END1.TXT"?51:12;
+                std::vector<std::byte> bytes(rows*46,std::byte{' '});
+                for(int i=0;i<rows;++i){bytes[i*46+44]=std::byte{'\r'};bytes[i*46+45]=std::byte{'\n'};}
+                bytes[0]=std::byte{'A'};
+                return bytes;
+            };
+            hooks.translated_line=[=](std::string_view asset,std::size_t)->std::optional<std::string_view>{
+                if(with_story&&asset=="END1.TXT")return label;
+                return std::nullopt;
+            };
+            bool translated=false;
+            hooks.draw_text=[&](EndingSurface&,EndingSurfaceText encoding,std::string_view line,int,int,std::uint8_t){
+                ++checks;
+                if((encoding==EndingSurfaceText::Utf8)!=translated||
+                   line!=(translated?chinese_text_prefix(label,16):"A "))
+                    throw std::runtime_error("Ending language/fallback test failed");
+            };
+            EndingSurface surface(std::move(hooks),lang);
+            for(const std::string_view asset:{"END1.TXT","END3.TXT"}){
+                translated=asset=="END1.TXT"&&with_story&&lang!=Language::Japanese;
+                surface.apply({D::Event,{K::LoadText,asset}},{});
+                surface.apply({D::RevealText,{K::TypeLine,asset},2},{});
+            }
+        }
+    }
+    if(checks!=16)throw std::runtime_error("Ending language reveal did not reach the renderer");
+    return checks;
+}
 #include "practice_retry_host.hpp"
 struct TitleDemoHost {
     using Run=soew::TitleDemoRun<soew::EncounterScene>;
@@ -839,6 +1053,8 @@ struct TitleDemoHost {
     bool reconcile_keys=false,menu_loop=false,stage_audio_published=false;
     int stage_track=-1;
     unsigned score_frame=0;
+    unsigned scroll_phase=soew::scroll_subpixels;
+    soew::MotionFrame motion_before;
     std::shared_ptr<std::atomic_bool> cancel;
     std::optional<std::future<Run>> stage_load;
     std::optional<std::future<Pcm>> pcm_load;
@@ -849,8 +1065,16 @@ struct App {
     RetryHostProbe retry_probe;
     std::array<Frame, 3> frames;
     std::optional<soew::ChineseDisplayPack> chinese_text;
+    std::optional<soew::ChineseDisplayPack> chinese_story;
+    bool wiki_english_story=false;
+    const soew::ChineseDisplayPack* story_translation()const{
+        return chinese_story?&*chinese_story:chinese_text?&*chinese_text:nullptr;
+    }
     std::array<Frame, 3> portraits;
+    Frame opening_title_page; // OP2 indices viewed through the OP.PI palette.
     std::array<Frame, 3> opening_strips;
+    std::optional<ZunSoftAssets> zunsoft_assets;
+    soew::ZunSoftOpening zunsoft;
     Opening opening;
     PresentationClock clock;
     bool focused=false,minimized=false,resizing=false;
@@ -864,6 +1088,9 @@ struct App {
     fs::path assets_root;
     std::optional<Frame> stage_intro_art;
     soew::StageIntro stage_intro;
+    PageTransition page_transition;
+    PresentationClock page_transition_clock;
+    std::function<void()> page_commit;
     std::optional<soew::EncounterScene> stage_scene;
     std::optional<soew::EndingPlayer> ending_player;
     std::optional<soew::EndingSurface> ending_surface;
@@ -878,6 +1105,16 @@ struct App {
     bool score_review_armed=false,score_release=false,death_presented=false;
     soew::ShotInput z_input;
     soew::PracticeMenu practice_menu;
+    soew::PracticePanel practice_panel;
+    soew::PracticeAssist practice_assist;
+    soew::PracticeToolsPanel practice_tools;
+    soew::PracticeDrag practice_drag;
+    std::uint16_t hud_input=0;
+    unsigned fast_retry_left=0;
+    bool skip_retry_intro=false;
+    soew::EncounterInfoKind lock_timer_kind=soew::EncounterInfoKind::None;
+    unsigned lock_timer_phase=0,lock_timer_frames=0;
+    bool run_assisted=false;
     std::optional<soew::PracticeStore> practice_store;
     std::optional<soew::PracticeBuilder> practice_builder;
     std::optional<std::future<soew::PracticeBuilder>> practice_load;
@@ -929,6 +1166,14 @@ struct App {
     std::string settings_warning;
     fs::path evidence_dir;
     PresentationClock stage_clock; // host test cadence, NOT verified original scheduler
+    unsigned scroll_phase=soew::scroll_subpixels;
+    soew::MotionFrame motion_before;
+    unsigned motion_stride=1;
+    bool display_frames_active=false;
+    bool paced_paint_due=false;
+    soew::LockedGameClock locked_clock;
+    HostTimingSample locked_timing{};
+    soew::FrameRateMeter frame_rate;
     AudioPreview audio;
     std::array<std::vector<std::byte>,15> songs,midi_songs;
     std::vector<std::byte> soundfont;
@@ -950,9 +1195,18 @@ struct App {
     int gameplay_audio_load_track=-1;
     bool audio_test_silent=false;
     soew::LocalizedText audio_status{L"",L""};
+    Frame replay_background;
+    Frame hiscore_background;
+    bool about_visible=false;
     Frame music_background;
+    std::vector<std::uint32_t> music_blue_plane;
+    soew::MusicRoomPolygons music_polygons;
+    PresentationClock music_clock;
+    std::optional<std::tuple<soew::Language,int,int,int,bool,bool,bool>> music_text_key;
+    std::vector<std::pair<std::size_t,std::uint32_t>> music_text_pixels;
     std::array<MusicRoomText,2> music_comments;
-    bool legacy_content=false;
+    std::array<std::optional<WikiMusicRoomText>,4> wiki_music;
+    int music_comment_scroll=0;
     const MusicRoomText& current_music_comments() const { return music_comments[menu.language==soew::Language::English]; }
     std::array<std::uint32_t,16> music_palette{};
     std::optional<soew::Scores> scores;
@@ -990,7 +1244,7 @@ struct App {
 using HostPerf=soew::HostPerf;
 HostPerf::Phase host_perf_phase(const App &app,bool enabled){
     using P=HostPerf::Phase;
-    if(!enabled)return P::Paused;
+    if(!enabled||app.practice_tools.open)return P::Paused;
     if(app.practice_builder||app.practice_load||app.practice_audio_load||app.replay_seek)return P::Loading;
     if(app.ending_player)return P::Ending;
     if(app.opening.active){
@@ -1023,21 +1277,106 @@ void host_perf_resources(App &app){
 }
 Frame opening_frame(const App &app) {
     const HostPerf::Span span(app.host_perf.get(),HostPerf::Metric::OpeningFrame);
-    Frame output=app.frames[1];const auto f=app.opening.frame;
-    if(f<Opening::door_end){const int width=app.opening.exposed_columns();for(int y=0;y<400;++y)for(int x=0;x<640;++x)if(x<320-width||x>=320+width)output.pixels[y*640+x]=0;}
-    if(f>=Opening::hold_end){
-        const auto strip=std::min(2u,(f-Opening::hold_end)/5);
-        std::copy(app.opening_strips[strip].pixels.begin(),app.opening_strips[strip].pixels.end(),output.pixels.begin());
-    }
+    const auto f=app.opening.frame;
+    const auto white=app.opening.white();
     if(f>=Opening::flash_end){
-        Frame title=app.frames[0];compose_frontend(title,app.font,app.menu);
-        const unsigned alpha=app.opening.title_alpha();
-        for(std::size_t i=0;i<output.pixels.size();++i){std::uint32_t color=0;for(unsigned shift:{0u,8u,16u}){const auto a=(output.pixels[i]>>shift)&255,b=(title.pixels[i]>>shift)&255;color|=((a*(255-alpha)+b*alpha)/255)<<shift;}output.pixels[i]=color;}
+        Frame title=app.frames[0];
+        if(f<Opening::end)draw_title_credit(title.pixels,app.font);
+        else compose_frontend(title,app.font,app.menu);
+        for(auto &pixel:title.pixels)pixel=opening_tone(pixel,white,true);
+        return title;
+    }
+    Frame output=app.frames[1];
+    if(f>=Opening::hold_end){
+        // The strips replace only the top 171 lines on page 0. Page 1
+        // already contains the title, but still uses page 0's shared palette.
+        const auto &strip=app.opening_strips[app.opening.strip()];
+        std::ranges::copy(strip.pixels,output.pixels.begin());
+        std::ranges::transform(output.pixels,app.opening_title_page.pixels,output.pixels.begin(),[white](auto effect,auto title){
+            return opening_tone(opening_page_pair(effect,title),white,true);
+        });
+    }else if(f<Opening::door_end){
+        const int width=app.opening.exposed_columns();
+        for(int y=0;y<400;++y)for(int x=0;x<640;++x){
+            auto &pixel=output.pixels[y*640+x];
+            pixel=x<320-width||x>=320+width?0:opening_tone(pixel,white,true);
+        }
     }
     return output;
 }
-void save_settings(App &app){if(!app.settings_enabled||!app.settings||app.replay_playback)return;if(!app.settings->save(soew::Settings::from(app.menu))){app.settings_warning=app.settings->warning;std::cerr<<"Settings not saved: "<<app.settings_warning<<'\n';}else app.settings_warning=app.settings->warning;}
-void audio_error(App &app){std::cerr<<"Audio preview error: "<<app.audio.error()<<'\n';app.audio_status={L"音声の出力を停止しました",L"Audio error; output stopped"};app.audio.stop();app.fm_enabled=false;}
+void test_opening_composition(){
+    auto app=std::make_unique<App>();
+    app->frames[0]={640,400,std::vector<std::uint32_t>(640*400,0x102040)};
+    app->frames[1]={640,400,std::vector<std::uint32_t>(640*400,0x123456)};
+    app->opening_title_page={640,400,std::vector<std::uint32_t>(640*400,0x224466)};
+    for(unsigned i=0;i<app->opening_strips.size();++i)
+        app->opening_strips[i]={640,171,std::vector<std::uint32_t>(640*171,0x102030+i)};
+    for(unsigned f=Opening::hold_end-1;f<Opening::flash_end;++f){
+        app->opening.frame=f;
+        const auto page=opening_frame(*app);
+        const auto blend=[&](std::uint32_t effect){
+            return f<Opening::hold_end?effect:opening_tone(opening_page_pair(effect,0x224466),app->opening.white(),true);
+        };
+        const auto strip=f<Opening::hold_end?0x123456:0x102030+app->opening.strip();
+        if(page.w!=640||page.h!=400||page.pixels.size()!=640*400||
+           page.pixels[0]!=blend(strip)||page.pixels[640*171-1]!=blend(strip)||
+           page.pixels[640*171]!=blend(0x123456)||page.pixels.back()!=blend(0x123456))
+            throw std::runtime_error("Opening strip must stay on the full-size opening page");
+    }
+    app->font.header.last_code=255;
+    th03::assets::MonochromeBitmap1 mono{};mono.bits.resize(32);mono.bits[0]=0x80;
+    app->font.glyphs.resize(256,{0,mono});
+    constexpr auto start=Menu::title_top*640+280,credit=380*640+544;
+    for(unsigned f=Opening::flash_end;f<=Opening::end;++f){
+        app->opening.frame=f;
+        const auto page=opening_frame(*app);
+        const auto white=app->opening.white();
+        const auto start_color=f<Opening::end?opening_tone(0x102040,white,true):0xffffff;
+        if(page.pixels[start]!=start_color||page.pixels[credit]!=opening_tone(0xffff00,white,true))
+            throw std::runtime_error("Opening fade must show the title before the menu labels");
+    }
+}
+Frame zunsoft_frame(const ZunSoftAssets &assets,const soew::ZunSoftOpening &animation){
+    Frame output{640,400,std::vector<std::uint32_t>(640*400)};
+    auto palette=assets.palette;
+    for(unsigned i=0;i<palette.size();++i)if(i!=15||animation.retrace>=animation.fade_start)
+        palette[i]=opening_tone(palette[i],100-animation.light(),false);
+    std::ranges::transform(assets.logo,output.pixels.begin(),[&](auto index){return palette[index];});
+    for(const auto &p:animation.particles)if(p.alive){
+        const auto &cel=*assets.cels.sprites[p.cel()];
+        const auto offset=p.offset();
+        const auto at=soew::RenderPoint::pixels((p.x*16+offset[0])/16-int(cel.width)/2,(p.y*16+offset[1])/16-int(cel.height)/2);
+        soew::blit_motion_sprite(output.pixels,at,cel.width,cel.height,[&](int x,int y){
+            const auto index=cel.pixels[y*cel.width+x];
+            return index==cel.transparent?soew::render_clear:palette[index];
+        },{0,0,640,400});
+    }
+    return output;
+}
+void save_settings(App &app){if(!app.settings_enabled||!app.settings||app.replay_playback)return;if(!app.settings->save(soew::Settings::from(app.menu,app.practice_tools.options))){app.settings_warning=app.settings->warning;std::cerr<<"Settings not saved: "<<app.settings_warning<<'\n';}else app.settings_warning=app.settings->warning;}
+template<class F> auto prepare_on_host(F work){
+#ifdef __EMSCRIPTEN__
+    std::promise<decltype(work())> ready;
+    try{ready.set_value(work());}catch(...){ready.set_exception(std::current_exception());}
+    return ready.get_future();
+#else
+    return std::async(std::launch::async,std::move(work));
+#endif
+}
+constexpr soew::LocalizedText preview_stopped{L"試聴を停止しました",L"Preview stopped",L"已停止试听",L"已停止試聽"};
+void audio_error(App &app){std::cerr<<"Audio preview error: "<<app.audio.error()<<'\n';app.audio_status={L"音声の出力を停止しました",L"Audio error; output stopped",L"音频出错，已停止播放",L"音訊出錯，已停止播放"};app.audio.stop();app.fm_enabled=false;}
+void update_audio_levels(App &app){
+    if(!app.audio.set_levels(app.menu.audio_levels))audio_error(app);
+#ifdef __EMSCRIPTEN__
+    soew_web_akyu_gain(soew::akyu_output_trim*app.menu.audio_levels.music/100.0f);
+#endif
+}
+void start_zunsoft(App &app){
+    if(!app.zunsoft_assets)return;
+    app.zunsoft.restart();
+    const auto &assets=*app.zunsoft_assets;
+    if(app.menu.music!=0&&!app.audio.start(assets.song,app.audio_test_silent,WAVE_MAPPER,{},assets.effects,{},false,0,false,app.menu.audio_levels))audio_error(app);
+}
 void cancel_gameplay_audio(App &app){
     ++app.gameplay_audio_generation;
     if(app.gameplay_audio_cancel)app.gameplay_audio_cancel->store(true,std::memory_order_relaxed);
@@ -1048,22 +1387,34 @@ void drain_gameplay_audio(App &app){
         app.gameplay_audio_load.reset();app.gameplay_audio_cancel.reset();
     }
 }
+void publish_akyu(const App &app, int track){
+#ifdef __EMSCRIPTEN__
+    if(app.menu.plays_akyu()&&track>=0){
+        soew_web_akyu_gain(soew::akyu_output_trim*app.menu.audio_levels.music/100.0f);
+        soew_web_akyu_track(track);
+    }
+#else
+    (void)app;(void)track;
+#endif
+}
+
 void start_preview(App &app,int track,bool effect_only=false,unsigned start_measure=0){
     cancel_gameplay_audio(app);if(!app.smoke&&app.stage_scene)app.gameplay_audio_attempted=-1;
     app.playing_track=-1;if(track>=0&&track<15)app.loaded_track=track;
-    if(track<0||track>=static_cast<int>(app.songs.size())){app.audio.stop();app.audio_status={L"試聴を停止しました",L"Preview stopped"};return;}
+    if(track<0||track>=static_cast<int>(app.songs.size())){app.audio.stop();app.audio_status=preview_stopped;return;}
     const auto music=app.menu.music;
     app.midi_mode=music==2;
     const HostPerf::Span span(app.host_perf.get(),HostPerf::Metric::AudioPublish);
     try{const auto &song=app.midi_mode?app.midi_songs.at(track):app.songs.at(track);
-        if(song.empty()||(app.midi_mode&&app.soundfont.empty())){app.audio_status={L"音源が見つからないため試聴できません",L"Preview unavailable: audio source missing"};app.audio.stop();return;}
-        if(!app.audio.start(song,app.audio_test_silent,WAVE_MAPPER,app.midi_mode?std::span<const std::byte>(app.soundfont):std::span<const std::byte>{},app.effect_bank,app.songs.at(track),music==0||effect_only,start_measure)){audio_error(app);return;}
+        if(song.empty()||(app.midi_mode&&app.soundfont.empty())){app.audio_status={L"音源が見つからないため試聴できません",L"Preview unavailable: audio source missing",L"缺少音源，无法试听",L"缺少音源，無法試聽"};app.audio.stop();return;}
+        if(!app.audio.start(song,app.audio_test_silent,WAVE_MAPPER,app.midi_mode?std::span<const std::byte>(app.soundfont):std::span<const std::byte>{},app.effect_bank,app.songs.at(track),music==0||effect_only,app.menu.plays_akyu()?0:start_measure,app.menu.plays_akyu(),app.menu.audio_levels)){audio_error(app);return;}
         app.playing_track=music==0||effect_only?-1:track;
+        publish_akyu(app,app.playing_track);
         app.fm_enabled=music!=0&&!effect_only;
         const auto file=std::string(soew::music_files.at(track))+(app.midi_mode?"MD":"");
-        app.audio_status=music==0?soew::LocalizedText{L"音楽・効果音なし",L"Music and sound effects off"}:soew::LocalizedText{L"",L""};
+        app.audio_status=music==0?soew::LocalizedText{L"音楽・効果音なし",L"Music and sound effects off",L"音乐和音效已关闭",L"音樂和音效已關閉"}:soew::LocalizedText{L"",L""};
         std::cout<<"preview_track="<<track<<" file="<<file<<" song_fnv="<<app.audio.song_hash()<<" prefill_pcm_fnv="<<app.audio.pcm_hash()<<'\n';
-    }catch(const std::exception&){app.audio.stop();app.fm_enabled=false;app.audio_status={L"試聴できませんでした",L"Could not play preview"};}
+    }catch(const std::exception&){app.audio.stop();app.fm_enabled=false;app.audio_status={L"試聴できませんでした",L"Could not play preview",L"无法试听",L"無法試聽"};}
 }
 int scene_music_track(const soew::EncounterScene &s){
     return s.sigma_music?14:s.mima_music?10:s.stones_enabled?8:s.stage==1&&(s.meira_appearance||s.meira_enabled)?7:soew::gameplay_music_track(s.stage,s.preboss_started,s.rika_enabled,s.marisa_music);
@@ -1072,13 +1423,55 @@ using DemoPhase=soew::TitleDemoPhase;
 using DemoOutcome=soew::TitleDemoOutcome;
 
 bool title_demo_active(const App &app){return app.title_demo&&app.title_demo->controller.phase()!=DemoPhase::Idle;}
+bool live_assist_controls(const App &app){
+    return app.stage_scene&&!app.replay_playback&&!title_demo_active(app)&&!app.stage_scene->paused&&
+        !app.stage_scene->life.game_over&&!app.stage_scene->continue_prompt()&&!app.stage_scene->extra_settlement.terminal()&&
+        !app.stage_scene->extra_settlement.showing_bonus()&&!app.stage_scene->stage5_result&&
+        !app.stage_intro.active()&&!app.ending_player&&app.score_review==App::ScoreReview::None&&!app.score_release&&
+        !app.run_pause_menu&&!app.practice_result&&!app.practice_escape&&!app.practice_visible&&
+        !app.practice_builder&&!app.practice_load&&!app.practice_audio_load&&!app.replay_menu.active();
+}
+bool practice_tools_available(const App &app){
+    if(app.practice_builder||app.practice_load||app.practice_audio_load||app.replay_menu.active()||app.replay_seek)return false;
+    if(app.page_transition.active()||app.about_visible)return false;
+    const bool title=app.menu_visible&&!app.stage_scene&&!app.opening.active&&!app.zunsoft.active()&&
+        !app.menu.music_room&&!app.scores_visible&&!app.ending_player&&!app.replay_playback&&
+        app.score_review==App::ScoreReview::None&&!app.score_release&&!title_demo_active(app);
+    return title||app.practice_visible||app.menu.practice_shot_select()||live_assist_controls(app);
+}
+soew::PracticeToolsPanel::Mode practice_tools_mode(const App &app){
+    using M=soew::PracticeToolsPanel::Mode;
+    return live_assist_controls(app)?(app.practice_session?M::Practice:M::Live):M::Setup;
+}
+void apply_live_assists(App &app){
+    app.stage_scene->practice_assist.tools=app.practice_assist.tools;
+    app.stage_scene->practice_assist.protect_last=app.practice_tools.options.enabled(soew::PracticeAdvanced::LastLife);
+    const auto &advanced=app.practice_tools.options;
+    if(advanced.rate_num()!=advanced.rate_den()||advanced.changes_input())
+        app.run_assisted=true;
+    if(app.practice_assist.tools){
+        // Replay events carry inputs, not live simulation modifiers.
+        app.run_assisted=true;
+        app.recorder.reset();
+    }
+}
+void update_practice_lock_timer(App &app){
+    const auto &options=app.practice_tools.options;
+    const auto key=options.enabled(soew::PracticeAdvanced::LockTimer)&&app.practice_assist.enabled(soew::PracticeTool::Timeout)?
+        soew::encounter_info(*app.stage_scene):soew::EncounterInfo{};
+    if(!key.active||key.dying||key.pending)app.lock_timer_frames=0;
+    else if(key.kind!=app.lock_timer_kind||key.phase!=app.lock_timer_phase)app.lock_timer_frames=1;
+    else ++app.lock_timer_frames;
+    app.lock_timer_kind=key.kind;app.lock_timer_phase=key.phase;
+}
 bool title_demo_foreground(HWND hwnd,const App &app){
     return app.focused&&GetForegroundWindow()==hwnd&&!app.minimized&&!app.resizing&&IsWindowEnabled(hwnd)&&!app.title_demo->menu_loop;
 }
 bool title_demo_idle_screen(const App &app){
     return app.menu_visible&&!app.opening.active&&!app.menu.options&&!app.menu.music_room&&!app.menu.shot_screen&&
+        !app.page_transition.active()&&!app.about_visible&&
         !app.stage_scene&&!app.ending_player&&!app.scores_visible&&app.score_review==App::ScoreReview::None&&!app.score_release&&
-        !app.practice_visible&&!app.practice_builder&&!app.practice_load&&!app.practice_audio_load&&
+        !app.practice_visible&&!app.practice_tools.open&&!app.practice_builder&&!app.practice_load&&!app.practice_audio_load&&
         !app.replay_menu.active()&&!app.replay_seek&&!app.gameplay_audio_load;
 }
 TitleDemoHost::Run no_title_demo_scene(const soew::TitleDemoSpec &){throw std::logic_error("Title demo loaded out of order");}
@@ -1109,6 +1502,7 @@ void publish_title_demo_audio(App &app,AudioPreview::Prepared pcm,int track){
     const HostPerf::Span span(app.host_perf.get(),HostPerf::Metric::AudioPublish);
     if(!app.audio.publish(std::move(pcm),WAVE_MAPPER,false,app.audio.active()))throw std::runtime_error(app.audio.error());
     app.loaded_track=app.playing_track=track;
+    publish_akyu(app,track);
     app.midi_mode=app.menu.music==2;app.fm_enabled=true;app.audio_status={L"",L""};
 }
 void restore_title_demo_audio(App &app){
@@ -1154,24 +1548,25 @@ bool title_demo_keydown(HWND hwnd,App &app,WPARAM key,bool repeat){
     demo.controller.update(true,true,no_title_demo_scene);
     if(demo.controller.phase()==DemoPhase::Rearm){
         cancel_title_demo_work(demo);restore_title_demo_audio(app);
-        demo.clock.reset(GetTickCount64());app.menu.allowed=false;
+        demo.clock.reset(host_ms());app.menu.allowed=false;
         InvalidateRect(hwnd,nullptr,FALSE);
     }
     return true;
 }
 void begin_title_demo_pcm(App &app){
     auto &demo=*app.title_demo;
-    const bool midi=app.menu.music==2,silent=app.audio_test_silent;
+    const bool midi=app.menu.music==2,silent=app.audio_test_silent,akyu=app.menu.plays_akyu();
     const int track=demo.stage_track;
     const std::span<const std::byte> stage=midi?app.midi_songs.at(track):app.songs.at(track),
         title=midi?app.midi_songs[0]:app.songs[0],font=midi?std::span<const std::byte>(app.soundfont):std::span<const std::byte>{},
         effects=app.effect_bank,stage_carrier=app.songs.at(track),title_carrier=app.songs[0];
     const auto cancel=demo.cancel;
-    demo.pcm_load.emplace(std::async(std::launch::async,[=]{
+    const auto levels=app.menu.audio_levels;
+    demo.pcm_load.emplace(prepare_on_host([=]{
         TitleDemoHost::Pcm pcm;
         if(midi&&font.empty())throw std::runtime_error("Title demo MIDI SoundFont unavailable");
-        pcm.stage=AudioPreview::prepare(stage,silent,font,effects,stage_carrier,false,0,cancel.get());
-        if(pcm.stage)pcm.title=AudioPreview::prepare(title,silent,font,effects,title_carrier,false,0,cancel.get());
+        pcm.stage=AudioPreview::prepare(stage,silent,font,effects,stage_carrier,false,0,cancel.get(),true,akyu,levels);
+        if(pcm.stage)pcm.title=AudioPreview::prepare(title,silent,font,effects,title_carrier,false,0,cancel.get(),true,akyu,levels);
         return pcm;
     }));
 }
@@ -1220,7 +1615,7 @@ bool advance_title_demo(HWND hwnd,App &app,std::uint64_t now){
                 const auto language=soew::simulation_language(app.menu.language);
                 demo.cancel=std::make_shared<std::atomic_bool>(false);
                 const auto cancel=demo.cancel;
-                demo.stage_load.emplace(std::async(std::launch::async,[root,spec,language,cancel]{
+                demo.stage_load.emplace(prepare_on_host([root,spec,language,cancel]{
                     if(cancel->load(std::memory_order_relaxed))return TitleDemoHost::Run{};
                     return soew::load_title_demo(root,spec,language,verify_title_demo_recording);
                 }));
@@ -1244,19 +1639,22 @@ bool advance_title_demo(HWND hwnd,App &app,std::uint64_t now){
                 scene.sound_output=[&app](unsigned id){if(app.audio.active()&&!app.audio.effect(id))audio_error(app);};
             }
             demo.controller.update(true,false,load);
-            demo.ready_scene.reset();demo.clock.reset(now);
+            demo.ready_scene.reset();demo.clock.reset(now);demo.motion_before.stage=-1;demo.scroll_phase=soew::scroll_subpixels;
         }catch(const std::exception &e){
             demo.controller.update(true,false,[&](const soew::TitleDemoSpec &)->TitleDemoHost::Run{throw std::runtime_error(e.what());});
         }
     }else{
         const auto *scene=demo.controller.scene();
-        const auto steps=demo.clock.advance(now,true,scene?scene->presentation_slowdown():1);
+        const auto pace=scene?scene->presentation_slowdown():1;
+        const auto steps=app.display_frames_active?app.locked_clock.advance(pace):demo.clock.advance(now,true,pace);
+        if(app.display_frames_active)demo.scroll_phase=soew::display_subframe(demo.scroll_phase,app.locked_clock.subframe(pace,soew::scroll_subpixels),steps);
         const HostPerf::Span span(steps&&scene?app.host_perf.get():nullptr,HostPerf::Metric::Simulation);
         for(unsigned i=0;i<steps&&demo.controller.phase()==phase;++i){
+            if(scene&&app.display_frames_active&&app.menu.smooth_background)scene->capture_motion(demo.motion_before);
             demo.controller.update(true,false,no_title_demo_scene);
             if(phase==DemoPhase::Score)++demo.score_frame;
         }
-        if(steps)InvalidateRect(hwnd,nullptr,FALSE);
+        if(steps||app.display_frames_active)InvalidateRect(hwnd,nullptr,FALSE);
     }
     if(demo.controller.phase()!=phase){
         if(demo.controller.phase()==DemoPhase::Score){
@@ -1284,7 +1682,7 @@ void sync_gameplay_bgm(App &app,bool foreground){
     const int wanted=scene_music_track(s);
     if(wanted>=6&&wanted!=13&&wanted!=s.stage+1&&!app.stage_scene->transition.boss_music_frame)
         app.stage_scene->transition.boss_music_frame=s.ticks;
-    const bool pause=app.stage_intro.active()||soew::gameplay_music_paused(foreground,s.paused,s.life.game_over,s.stage2_preview_boundary||s.stage3_preview_boundary||(s.rika_enabled&&s.rika.done&&!s.transitions_enabled));
+    const bool pause=app.stage_intro.active()||app.practice_tools.open||app.fast_retry_left||soew::gameplay_music_paused(foreground,s.paused,s.life.game_over,s.stage2_preview_boundary||s.stage3_preview_boundary||(s.rika_enabled&&s.rika.done&&!s.transitions_enabled));
     if(app.smoke){
         if(app.gameplay_audio_attempted!=wanted){app.gameplay_audio_attempted=wanted;start_preview(app,wanted,false,app.practice_bgm_measure);app.practice_bgm_measure=0;if(app.audio.active())++app.gameplay_audio_starts;}
     }else{
@@ -1297,7 +1695,7 @@ void sync_gameplay_bgm(App &app,bool foreground){
                     else{
                         const HostPerf::Span span(app.host_perf.get(),HostPerf::Metric::AudioPublish);
                         if(!app.audio.publish(std::move(prepared),WAVE_MAPPER,pause))audio_error(app);
-                        else{app.loaded_track=wanted;app.playing_track=app.menu.music==0?-1:wanted;app.midi_mode=app.menu.music==2;app.fm_enabled=app.menu.music!=0;++app.gameplay_audio_starts;app.audio_status={L"",L""};}
+                        else{app.loaded_track=wanted;app.playing_track=app.menu.music==0?-1:wanted;publish_akyu(app,app.playing_track);app.midi_mode=app.menu.music==2;app.fm_enabled=app.menu.music!=0;++app.gameplay_audio_starts;app.audio_status={L"",L""};}
                     }
                 }
             }catch(const std::exception&){app.audio_status={L"ステージ曲を準備できませんでした",L"Could not prepare stage music"};}
@@ -1305,11 +1703,12 @@ void sync_gameplay_bgm(App &app,bool foreground){
         }
         if(app.gameplay_audio_attempted!=wanted&&!app.gameplay_audio_load&&!app.practice_audio_load){
             app.gameplay_audio_attempted=wanted;
-            const bool midi=app.menu.music==2,off=app.menu.music==0,silent=app.audio_test_silent;
-            const auto *song=midi?&app.midi_songs.at(wanted):&app.songs.at(wanted);const auto *font=midi?&app.soundfont:nullptr;const auto *effects=&app.effect_bank,*carrier=&app.songs.at(wanted);const auto measure=app.practice_bgm_measure;app.practice_bgm_measure=0;
+            const bool midi=app.menu.music==2,off=app.menu.music==0,silent=app.audio_test_silent,akyu=app.menu.plays_akyu();
+            const auto *song=midi?&app.midi_songs.at(wanted):&app.songs.at(wanted);const auto *font=midi?&app.soundfont:nullptr;const auto *effects=&app.effect_bank,*carrier=&app.songs.at(wanted);const auto measure=akyu?0:app.practice_bgm_measure;app.practice_bgm_measure=0;
             app.gameplay_audio_cancel=std::make_shared<std::atomic_bool>(false);const auto cancel=app.gameplay_audio_cancel;
+            const auto levels=app.menu.audio_levels;
             app.gameplay_audio_load_track=wanted;app.gameplay_audio_load_generation=app.gameplay_audio_generation;
-            try{app.gameplay_audio_load.emplace(std::async(std::launch::async,[song,font,effects,carrier,off,silent,measure,cancel](){const auto song_copy=*song,font_copy=font?*font:std::vector<std::byte>{},effects_copy=*effects,carrier_copy=*carrier;return AudioPreview::prepare(song_copy,silent,font_copy,effects_copy,carrier_copy,off,measure,cancel.get());}));}
+            try{app.gameplay_audio_load.emplace(prepare_on_host([song,font,effects,carrier,off,silent,measure,cancel,akyu,levels](){const auto song_copy=*song,font_copy=font?*font:std::vector<std::byte>{},effects_copy=*effects,carrier_copy=*carrier;return AudioPreview::prepare(song_copy,silent,font_copy,effects_copy,carrier_copy,off,measure,cancel.get(),true,akyu,levels);}));}
             catch(const std::exception&){app.audio_status={L"ステージ曲を準備できませんでした",L"Could not prepare stage music"};app.gameplay_audio_cancel.reset();}
         }
     }
@@ -1333,10 +1732,14 @@ const soew::StageDialogue *live_mima_tap_dialogue(const App &app){
 }
 void arm_stage_intro(App &app,bool authentic_entry){
     // Synthetic smoke calls step the scene directly, not via the host timer.
-    app.stage_intro.arm(GetTickCount64(),authentic_entry&&!app.smoke&&app.menu.stage_intro&&app.stage_intro_art.has_value());
+    app.stage_intro.arm(host_ms(),authentic_entry&&!app.smoke&&app.menu.stage_intro&&app.stage_intro_art.has_value());
 }
 void launch_stage(App &app,int id,bool stage4_trial=false){
     app.death_presented=false;app.score_review=App::ScoreReview::None;app.pending_score.reset();
+    if(!app.stage_scene)app.practice_assist.info=app.menu.show_more_info;
+    app.run_assisted=false;
+    app.hud_input=0;
+    app.fast_retry_left=app.lock_timer_frames=0;
     app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
     app.dialogue_hold.clear();
     cancel_gameplay_audio(app);
@@ -1348,7 +1751,7 @@ void launch_stage(App &app,int id,bool stage4_trial=false){
     const bool extra=id==5&&(app.extra_trial||app.extra_candidate||(app.replay_playback&&app.replay_playback->config.extra));
     if(id==5&&!extra&&!app.smoke&&app.gameplay_audio_enabled)throw std::runtime_error("Extra is not enabled in this build mode");
     if(extra&&!app.extra_trial&&!app.replay_playback&&(!app.menu.extra_mode||!app.menu.unlocked))throw std::runtime_error("Extra is locked");
-    const soew::NativeReplayConfig config=app.replay_playback?app.replay_playback->config:soew::NativeReplayConfig{1234,id,rules.shot,rules.rank,rules.lives,rules.bombs,app.menu.music,app.menu.reduced,app.menu.autofire,stage4_trial,id==4&&app.stage5_trial,app.stage5_mainline,extra};
+    const soew::NativeReplayConfig config=app.replay_playback?app.replay_playback->config:soew::NativeReplayConfig{1234,id,rules.shot,rules.rank,rules.lives,rules.bombs,app.menu.replay_music(),app.menu.reduced,app.menu.autofire,stage4_trial,id==4&&app.stage5_trial,app.stage5_mainline,extra};
     app.stage_scene=soew::load_replay_scene(app.assets_root,config,soew::simulation_language(app.menu.language));
     arm_stage_intro(app,(id==0||id==5)&&!stage4_trial&&!app.stage5_trial&&!app.extra_trial);
     app.replay_session.emplace(config,app.replay_playback&&!app.replay_playback->summary);
@@ -1357,14 +1760,32 @@ void launch_stage(App &app,int id,bool stage4_trial=false){
     app.run_entry_stage=id;app.run_entry_stage4_trial=stage4_trial;app.run_pause_menu=false;
     app.recorder.reset();app.recording_timing={};
     if(!app.replay_playback&&app.replay_recording&&(app.settings_enabled||app.smoke)&&(id<5||extra))app.recorder.emplace(config);
-    app.stage_entry_release=true;app.stage_clock.reset(GetTickCount64());app.gameplay_audio_attempted=-1;
+    app.stage_entry_release=true;app.stage_clock.reset(host_ms());app.scroll_phase=soew::scroll_subpixels;app.motion_before.stage=-1;app.gameplay_audio_attempted=-1;
     if(app.gameplay_audio_enabled)sync_gameplay_bgm(app,app.smoke||(app.focused&&!app.minimized&&!app.resizing));
     else app.audio_status={L"診断ステージ：音声なし",L"Diagnostic stage: audio disabled"};
-    if(app.gameplay_audio_enabled&&app.menu.music!=0&&app.audio.active())app.audio.effect(13);
     app.notice=app.tr(L"Esc：一時停止　会話中はZ長押しで早送り",L"Esc: Pause Menu | Hold Z during dialogue to fast-forward",L"Esc：暂停菜单 | 对话时按住 Z 快进",L"Esc：暫停選單 | 對話時按住 Z 快轉");
+}
+const wchar_t *shot_select_notice(const App &app){
+    return app.tr(L"左右：ショット選択　Z / Enter：開始　Esc：戻る",L"Left/Right: choose shot   Z/Enter: start   Esc: back",L"左右：选择机体  Z / Enter：开始  Esc：返回",L"左右：選擇機體  Z / Enter：開始  Esc：返回");
+}
+void launch_selected_stage(App &app){
+    try{launch_stage(app,app.menu.rules().stage);}
+    catch(const std::exception &error){
+        app.stage_scene.reset();app.menu.shot_confirmed=false;
+        std::cerr<<"Stage load failed: "<<error.what()<<'\n';
+        app.notice=app.tr(L"ステージを読み込めませんでした",L"Could not load stage",L"无法载入关卡",L"無法載入關卡");
+    }
+}
+void transition_page(App &app,std::function<void()> commit,bool confirm_delay=false){
+    app.menu.allowed=false;
+    if(app.smoke){commit();return;}
+    app.page_commit=std::move(commit);
+    app.page_transition.start(confirm_delay?PageTransition::ConfirmDelay:PageTransition::FadeOut);
+    app.page_transition_clock.defer_batch(host_ms());
 }
 void return_to_title(App &app){
     app.stage_intro.cancel();
+    app.page_transition.start(PageTransition::Idle);
     app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
     stop_gameplay_bgm(app);app.stage_scene.reset();app.ending_player.reset();app.ending_surface.reset();
     app.pending_score.reset();app.score_review=App::ScoreReview::None;app.score_release=false;app.run_pause_menu=false;
@@ -1379,13 +1800,15 @@ void publish_replay(App &app,soew::NativeReplay replay,std::unique_ptr<soew::Enc
                     soew::ReplaySession session,std::size_t cursor,bool from_start=true){
     stop_gameplay_bgm(app);
     app.replay_menu_restore=app.menu;app.replay_cursor=cursor;app.replay_playback=std::move(replay);
+    app.hud_input=0;
     const auto &run=*app.replay_playback;
-    app.menu.music=run.config.music;app.menu.autofire=run.config.autofire;app.menu.reduced=run.config.reduced;
+    if(!app.menu.plays_akyu()||run.config.music==Menu::music_off)app.menu.music=run.config.music;
+    app.menu.autofire=run.config.autofire;app.menu.reduced=run.config.reduced;
     app.stage_scene.emplace(std::move(*scene));app.replay_session.emplace(std::move(session));
     app.run_entry_stage=app.stage_scene->stage;app.run_entry_stage4_trial=run.config.stage4_trial;app.run_pause_menu=false;
     app.recorder.reset();app.practice_session.reset();app.practice_visible=app.practice_result=app.practice_escape=false;
     app.z_input.clear();app.dialogue_hold.clear();app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
-    app.stage_entry_release=true;app.stage_clock.reset(GetTickCount64());
+    app.stage_entry_release=true;app.stage_clock.reset(host_ms());app.scroll_phase=soew::scroll_subpixels;app.motion_before.stage=-1;
     app.stage_scene->sound.enabled=app.menu.music!=0&&(run.practice||!app.effect_bank.empty());
     app.stage_scene->sound_output=[&app](unsigned id){if(app.menu.music!=0&&!app.effect_bank.empty()&&app.audio.active()&&!app.audio.effect(id))audio_error(app);};
     app.practice_bgm_measure=run.practice?soew::practice_music_measure(run.practice->spec):0;
@@ -1405,14 +1828,14 @@ void launch_replay(App &app,const fs::path &file,int target=-1){
     else {
         // Run the same sound state machine, without an output callback.
         scene->sound.enabled=run.config.music!=0&&!app.effect_bank.empty();
-        app.replay_seek.emplace(App::ReplaySeek{target,boundary,0,GetTickCount64(),std::move(run),std::move(scene),std::move(session)});
+        app.replay_seek.emplace(App::ReplaySeek{target,boundary,0,host_ms(),std::move(run),std::move(scene),std::move(session)});
     }
 }
 void advance_replay_seek(App &app){
     auto &seek=*app.replay_seek;
     const auto started=std::chrono::steady_clock::now();
     const auto fail=[&](std::string_view error){app.replay_seek.reset();app.replay_menu.complete_play(false,error);};
-    if(GetTickCount64()-seek.started>120000){fail("SEEK BUDGET");return;}
+    if(host_ms()-seek.started>120000){fail("SEEK BUDGET");return;}
     for(unsigned i=0;i<256;++i){
         const auto step=seek.session.step_playback(*seek.scene,seek.run,seek.cursor,seek.target);
         if(step.status!=soew::ReplayStepStatus::Running||seek.cursor>seek.boundary){
@@ -1428,14 +1851,21 @@ void advance_replay_seek(App &app){
 void refresh_replay_catalog(App &app){
     soew::ReplaySlotStore store(app.replay_dir);
     app.replay_catalog={};
+    const auto add=[&](soew::ReplayMenuEntry id,const soew::ReplaySlotEntry &entry){
+        const auto &listing=entry.listing;
+        app.replay_catalog.add_browse(id,listing&&listing->practice.has_value(),listing&&listing->config.extra,
+                                     entry.status==soew::ReplaySlotStatus::Ready);
+    };
     for(std::size_t i=0;i<app.replay_slots.size();++i){
         auto &entry=app.replay_slots[i];entry=store.inspect(i,false);
         using State=soew::ReplaySlotState;
         app.replay_catalog.slots[i]=entry.status==soew::ReplaySlotStatus::Empty?State::Empty:
             entry.status==soew::ReplaySlotStatus::Ready?(entry.can_replace()?State::Ready:State::ReadyProtected):
             (entry.can_replace()?State::Unavailable:State::UnavailableProtected);
+        if(entry.status!=soew::ReplaySlotStatus::Empty)add({false,i},entry);
     }
-    app.replay_legacy=store.legacy_entries();app.replay_catalog.legacy_count=app.replay_legacy.size();
+    app.replay_legacy=store.legacy_entries();
+    for(std::size_t i=0;i<app.replay_legacy.size();++i)add({true,i},app.replay_legacy[i]);
 }
 void open_replay_browser(App &app){
     try{refresh_replay_catalog(app);app.replay_menu.begin_browse();app.menu.selected=7;}
@@ -1450,7 +1880,7 @@ void finalize_replay(App &app){
        !app.recorder->replay().summary&&!app.recorder->finalize(*app.replay_session->summary()))app.recorder.reset();
 }
 bool begin_replay_save(App &app,soew::ReplaySaveOrigin origin){
-    if(!app.recorder||!app.recorder->can_save())return false;
+    if(app.run_assisted||!app.recorder||!app.recorder->can_save())return false;
     try{
         auto recorder=*app.recorder;
         if(!recorder.replay().summary){
@@ -1472,6 +1902,11 @@ bool begin_replay_save(App &app,soew::ReplaySaveOrigin origin){
 void handle_replay_menu(App &app,unsigned input){
     using Action=soew::ReplayMenuAction;using Screen=soew::ReplayMenuScreen;
     const auto prior=app.replay_menu.screen();const auto origin=app.replay_menu.origin();
+    if(prior==Screen::Browse&&(input&soew::ReplayMenu::cancel)){
+        if(app.replay_menu.input_released())
+            transition_page(app,[&app,input]{app.replay_menu.update(input,app.replay_catalog);});
+        return;
+    }
     const auto action=app.replay_menu.update(input,app.replay_catalog);
     try{
         soew::ReplaySlotStore store(app.replay_dir);
@@ -1523,22 +1958,229 @@ void handle_replay_menu(App &app,unsigned input){
     }
 }
 Frame practice_frame(const App &app){
-    Frame frame{640,400,std::vector<std::uint32_t>(640*400)};
+    auto frame=app.frames[2];
+    auto native=app.menu;
+    native.begin_practice_shot_select(app.practice_panel.shot);
+    compose_shots(frame,app.portraits,native,app.selected_color,app.unselected_color);
     const auto lang=app.menu.language;
-    const auto fallback=[&](std::wstring_view text,int x,int y,std::uint32_t color){jp_text(frame,text,x,y,color);};
-    soew::draw_practice_menu(frame.pixels,app.practice_menu,lang,[&](std::wstring_view label,int x,int y,std::uint32_t color){
-        if(chinese_display(lang))display_text(frame,label,x,y,color,lang,600-x);
-        else if(x+menu_text_width(label)<=frame.w)draw_menu_text(frame.pixels,app.font,label,x,y,color,fallback);
-        else fallback(label,x,y,color);
-    });
+    using T=soew::PracticeText;
+    const bool loading=!app.practice_load_cancelled&&(app.practice_load||app.practice_audio_load||app.practice_builder);
+    struct TextRun {std::wstring value;RECT bounds;std::uint32_t color;T style;bool right;};
+    std::vector<TextRun> runs;
+    soew::draw_practice_panel(frame.pixels,app.practice_panel,app.practice_menu,lang,loading,
+        app.selected_color,app.unselected_color,
+        [&](int l,int t,int r,int b,std::uint32_t color){
+            shot_box(frame,l,t,r,b,color);draw_practice_grip(frame,{l,t,r,b},app.unselected_color);
+        },
+        [&](std::wstring_view label,int x,int y,int right,int height,std::uint32_t color,T style,bool align_right){
+            if(style==T::Stage&&lang==soew::Language::English){
+                for(const auto c:label){draw_glyph(frame.pixels,app.font,glyph_code(static_cast<char>(c)),x,y,color);x+=16;}
+            }else runs.push_back({std::wstring(label),{x,y,right,y+height},color,style==T::Stage?T::Body:style,align_right});
+        });
+    if(runs.empty())return frame;
+    struct Surface {
+        HDC dc=CreateCompatibleDC(nullptr);
+        HBITMAP bitmap=nullptr;
+        HGDIOBJ saved_bitmap=nullptr,saved_font=nullptr;
+        std::array<HFONT,2> fonts{};
+        ~Surface(){
+            if(saved_font)SelectObject(dc,saved_font);
+            if(saved_bitmap)SelectObject(dc,saved_bitmap);
+            for(auto font:fonts)if(font)DeleteObject(font);
+            if(bitmap)DeleteObject(bitmap);
+            if(dc)DeleteDC(dc);
+        }
+    } canvas;
+    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=frame.w;
+    info.bmiHeader.biHeight=-frame.h;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+    void *bits=nullptr;canvas.bitmap=CreateDIBSection(canvas.dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(!canvas.dc||!canvas.bitmap)throw std::runtime_error("Practice panel surface allocation failed");
+    const auto family=soew::localized(lang,L"MS Gothic",L"MS Gothic",L"SimSun",L"PMingLiU");
+    const auto charset=lang==soew::Language::ChineseSimplified?GB2312_CHARSET:lang==soew::Language::ChineseTraditional?CHINESEBIG5_CHARSET:SHIFTJIS_CHARSET;
+    for(unsigned i=0;i<canvas.fonts.size();++i){
+        constexpr std::array<int,2> sizes={16,14};
+        canvas.fonts[i]=CreateFontW(-sizes[i],0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,charset,
+            OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,DEFAULT_PITCH,family);
+        if(!canvas.fonts[i])throw std::runtime_error("Practice panel font allocation failed");
+    }
+    canvas.saved_bitmap=SelectObject(canvas.dc,canvas.bitmap);
+    canvas.saved_font=SelectObject(canvas.dc,canvas.fonts[0]);
+    SetBkMode(canvas.dc,TRANSPARENT);
+    auto *surface=static_cast<std::uint32_t*>(bits);
+    std::copy(frame.pixels.begin(),frame.pixels.end(),surface);
+    for(auto &run:runs){
+        SelectObject(canvas.dc,canvas.fonts[unsigned(run.style)]);
+        SetTextColor(canvas.dc,RGB((run.color>>16)&255,(run.color>>8)&255,run.color&255));
+        DrawTextW(canvas.dc,run.value.data(),int(run.value.size()),&run.bounds,
+            DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS|(run.right?DT_RIGHT:DT_LEFT));
+    }
+    GdiFlush();std::copy_n(surface,frame.pixels.size(),frame.pixels.begin());
     return frame;
 }
+void draw_practice_tools(Frame &frame,const App &app){
+    using P=soew::PracticeToolsPanel;using K=P::Kind;
+    const auto &panel=app.practice_tools;
+    const auto &options=panel.options;
+    const auto &reaction=panel.reaction;
+    const auto b=panel.window.bounds(P::base);
+    const auto lang=app.menu.language;
+    dim_practice_overlay(frame,b,2);
+    draw_practice_grip(frame,b,app.unselected_color);
+    const auto tr=[&](const wchar_t *ja,const wchar_t *en,const wchar_t *hans,const wchar_t *hant){return soew::localized(lang,ja,en,hans,hant);};
+    const auto rect=[&](int l,int t,int r,int bottom,std::uint32_t color){
+        const auto box=panel.window.bounds({l,t,r,bottom});
+        for(int y=box.top;y<box.bottom;++y)std::fill_n(frame.pixels.begin()+y*frame.w+box.left,box.right-box.left,color);
+    };
+    const auto print=[&](std::wstring_view label,int x,int y,std::uint32_t color,soew::Language language,int width=250){
+        display_text(frame,label,x+panel.window.offset.x,y+panel.window.offset.y,color,language,width);
+    };
+    const auto heading=[&](std::wstring_view label,int x,int y){print(label,x,y,app.selected_color,lang);};
+    const auto slider=[&](int i,int y,int value,int limit,bool selected){
+        const auto track=panel.track(i);
+        const int x=track.position(value,1,limit);
+        const auto color=selected?app.selected_color:app.unselected_color;
+        rect(track.left-2,y+8,track.right+3,y+11,0x4c4653);
+        rect(track.left-2,y+8,x+1,y+11,0x797180);
+        rect(x-2,y+5,x+3,y+14,color);
+    };
+    heading(P::title(lang),29,21);
+    heading(tr(L"ゲーム速度",L"Game speed",L"游戏速度",L"遊戲速度"),340,28);
+    heading(soew::text::option_labels[unsigned(Menu::Option::Language)](lang),340,111);
+    heading(tr(L"反応速度テスト",L"Reaction test",L"反应测试",L"反應測試"),340,227);
+    for(int i=0;i<P::count;++i){
+        if(!panel.available_row(i))continue;
+        const auto row=panel.row(i);
+        const auto [x,y,right,bottom]=row.bounds;
+        const bool selected=i==panel.focus;
+        if(selected)rect(x-8,y+4,x-6,y+13,app.selected_color);
+        std::wstring label;
+        auto color=0xffffffu;
+        auto row_lang=lang;
+        int text_x=x;
+        const auto mark=[&](bool on){if(on)color=0x66ff88;return on?L"[+] ":L"[ ] ";};
+        switch(row.kind){
+        case K::Tool:{
+            const bool on=app.practice_assist.active_row(row.index);
+            label=practice_tool_label(row.index,on,lang);
+            if(on)color=0x66ff88;
+            break;
+        }
+        case K::Option:
+            label=mark(options.enabled(soew::PracticeAdvanced::Option(row.index)));
+            label+=soew::practice_advanced_labels[row.index](lang);break;
+        case K::Retry:
+            label=L"R: ";label+=soew::text::restart(lang);
+            break;
+        case K::Speed:{
+            slider(i,y,panel.speed_draft,panel.speed_max(),selected);text_x=506;
+            const auto fps=options.free_fps?unsigned(panel.speed_draft):options.preset_to_fps(unsigned(panel.speed_draft));
+            constexpr std::array fractions={L".00",L".25",L".50",L".75"};
+            if(!options.free_fps)label=L"x"+std::to_wstring(panel.speed_draft/4)+fractions[panel.speed_draft%4]+L" ";
+            label+=std::to_wstring(fps)+L" fps";break;
+        }
+        case K::FreeSpeed:
+            label=mark(options.free_fps);label+=tr(L"フレームレート指定",L"Custom FPS",L"自定义帧率",L"自訂幀率");break;
+        case K::Apply:
+            label=tr(L"適用",L"Apply",L"应用",L"套用");
+            color=panel.speed_dirty()?app.selected_color:app.unselected_color;break;
+        case K::Language:{
+            const auto choice=P::choices[row.index];
+            label=soew::text::language_names[unsigned(choice)];
+            row_lang=choice;
+            if(choice==lang)color=0x66ff88;
+            break;
+        }
+        case K::Setting:{
+            const auto setting=P::settings[row.index];
+            const auto value=soew::text::option_value(lang,setting,app.menu.option_value(setting));
+            const int value_width=display_text_width(value,lang);
+            print(value,right-value_width,y+1,selected?app.selected_color:color,lang,value_width);
+            label=setting==Menu::Option::Hitboxes?tr(L"判定表示",L"Show Hitboxes",L"显示判定区",L"顯示判定區"):
+                tr(L"連射速度",L"Autofire Rate",L"连射速度",L"連射速度");
+            break;
+        }
+        case K::ReactionMode:
+            label=reaction.release?tr(L"方向キーを離す",L"Release an arrow key",L"松开方向键",L"放開方向鍵"):
+                tr(L"方向キーを押す",L"Press an arrow key",L"按下方向键",L"按下方向鍵");break;
+        case K::ReactionProgress:
+            label=mark(reaction.progress);label+=tr(L"待ち時間を表示",L"Show wait progress",L"显示等待进度",L"顯示等待進度");break;
+        case K::Trials:
+            slider(i,y,reaction.trials,20,selected);
+            print(std::to_wstring(reaction.trials),568,y+1,color,lang);
+            label=tr(L"試行回数",L"Trials",L"测试次数",L"測試次數");break;
+        case K::ReactionStart:
+            label=tr(L"テスト開始",L"Start test",L"开始测试",L"開始測試");break;
+        }
+        print(label,text_x,y+1,color,row_lang,right-text_x);
+    }
+    using R=soew::PracticeReaction;
+    if(reaction.active()){
+        const bool ready=reaction.state==R::Ready,hold=reaction.state==R::WaitHold;
+        rect(340,258,606,310,ready?0x268044:hold?0x8c712e:0x993333);
+        print(hold?tr(L"方向キーを押し続ける",L"Hold an arrow key",L"按住方向键",L"按住方向鍵"):
+            ready?(reaction.release?tr(L"離す",L"Release",L"松开",L"放開"):tr(L"押す",L"Press",L"按下",L"按下")):
+            tr(L"緑になるまで待つ",L"Wait for green",L"等待变绿",L"等待變綠"),352,276,0xffffff,lang);
+        if(reaction.progress&&!hold){
+            const auto elapsed=std::min(panel.reaction_now-reaction.start,reaction.delay);
+            rect(340,314,606,318,0x4c4653);
+            rect(340,314,340+int(266*elapsed/reaction.delay),318,app.selected_color);
+        }
+    }else if(reaction.state==R::Early){
+        print(tr(L"早すぎます",L"Too early",L"太早了",L"太早了"),340,323,0xff9999,lang);
+    }else if(reaction.count){
+        const auto milliseconds=[](std::int64_t us){
+            const auto ms=us/1000;
+            return std::wstring(us<0&&ms==0?L"-":L"")+std::to_wstring(ms)+L" ms";
+        };
+        print(std::to_wstring(reaction.count)+L"/"+std::to_wstring(reaction.trials)+L"  "+milliseconds(reaction.last),340,323,0xffffff,lang);
+        if(reaction.count>=reaction.trials)
+            print(tr(L"平均 ",L"Average ",L"平均 ",L"平均 ")+milliseconds(reaction.total/reaction.count),340,342,0xffffff,lang);
+    }
+}
+void compose_music_room(App &app){
+    const bool audio=app.audio.active();
+    const auto key=std::tuple(app.menu.language,app.menu.music_selected,app.menu.music_comment,app.music_comment_scroll,audio,app.midi_mode,app.menu.plays_akyu());
+    if(app.music_text_key!=key){
+        // Not a 4-bit palette color. Cache just the text pixels so their
+        // glyphs stay above the original single-plane animation.
+        constexpr std::uint32_t transparent=0x010203;
+        Frame layer{640,400,std::vector<std::uint32_t>(640*400,transparent)};
+        const auto &wiki=app.wiki_music[static_cast<int>(app.menu.language)];
+        paint_music_text(layer,app.menu,app.current_music_comments(),wiki?&*wiki:nullptr,app.music_comment_scroll,app.music_palette,
+                         app.chinese_text?&*app.chinese_text:nullptr,audio,app.midi_mode,app.menu.akyu_available,app.menu.plays_akyu());
+        app.music_text_pixels.clear();
+        for(std::size_t i=0;i<layer.pixels.size();++i)
+            if(const auto color=layer.pixels[i]&0xffffffu;color!=transparent)app.music_text_pixels.emplace_back(i,color);
+        app.music_text_key=key;
+    }
+    app.composed=app.music_background;
+    app.music_polygons.paint(app.composed.pixels,app.music_blue_plane);
+    for(const auto &[offset,color]:app.music_text_pixels)app.composed.pixels[offset]=color;
+}
+
+void scroll_music_comment(HWND hwnd,App &app,int delta){
+    const auto &wiki=app.wiki_music[static_cast<int>(app.menu.language)];
+    if(!wiki)return;
+    app.music_comment_scroll=std::clamp(app.music_comment_scroll+delta,0,music_comment_max_scroll(*wiki,app.menu.music_comment));
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+
 void compose_replay_menu(App &app){
     using Screen=soew::ReplayMenuScreen;
     auto &f=app.composed;
-    f=Frame{640,400,std::vector<std::uint32_t>(640*400,0x111426)};
+    f=app.replay_background;
     const auto lang=app.menu.language;
-    const auto draw=[&](std::wstring_view t,int x,int y,std::uint32_t color=0xffffff,int max_width=640){display_text(f,t,x,y,color,lang,max_width);};
+    const auto draw=[&](std::wstring_view t,int x,int y,std::uint32_t color=0xffffff,int max_width=640){
+        display_text(f,fit_display_text(t,std::min(max_width,640-x),lang),x,y,color,lang,max_width);
+    };
+    const auto box=[&](int x,int y,int w,int h,std::uint32_t color){
+        for(int row=y;row<y+h;++row)std::fill_n(f.pixels.begin()+row*640+x,w,color);
+    };
+    const auto shade=[&](int x,int y,int w,int h,std::uint32_t color){
+        for(int row=y;row<y+h;++row)for(auto &pixel:std::span(f.pixels).subspan(row*640+x,w))
+            pixel=((pixel&0xfefefeu)>>1)+((color&0xfefefeu)>>1);
+    };
+    constexpr std::uint32_t panel=0x1a2135,rule=0x384663,selected_bg=0x303a54,muted=0xaab6cd,empty=0x8290ab,accent=0xffff00;
     const auto wide=[](std::string_view s){return std::wstring(s.begin(),s.end());};
     const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
     namespace words=soew::text;
@@ -1550,15 +2192,29 @@ void compose_replay_menu(App &app){
     const auto screen=app.replay_menu.screen();
     const auto selected=app.replay_menu.selected_entry();
     const auto title=(screen==Screen::Browse||screen==Screen::Details||screen==Screen::Starting?words::replay_browser:words::save_replay)(lang);
-    draw(title,320-display_text_width(title,lang)/2,24,0xffff00);
+    box(24,16,592,34,panel);
+    box(24,49,592,1,rule);
+    draw(title,320-display_text_width(title,lang)/2,24,accent);
     if(screen==Screen::Name){
-        draw(words::name(lang)+wide(app.replay_menu.name_editor().text()),64,88);
         const auto &editor=app.replay_menu.name_editor();
+        draw(words::name(lang),64,88);
+        for(std::size_t i=0;i<editor.capacity;++i){
+            const int x=192+int(i)*24;
+            const bool current=i==editor.cursor();
+            box(x,84,20,24,current?selected_bg:panel);
+            box(x,106,20,1,current?accent:rule);
+            const wchar_t letter=editor.cells()[i];
+            draw(std::wstring_view(&letter,1),x+6,88,current?accent:0xffffff);
+        }
         for(std::size_t i=0;i<editor.columns*editor.rows;++i){
             if(!editor.selectable(i))continue;
             const auto label=i==editor.end_key?tr(L"完",L"END",L"完",L"完"):i==editor.back_key?tr(L"消",L"DEL",L"删",L"刪"):i==editor.advance_key?L">":i==editor.space_key?tr(L"空",L"SP",L"空",L"空"):std::wstring(1,wchar_t(editor.character(i)));
-            draw(label,52+int(i%editor.columns)*33-display_text_width(label,lang)/2,152+int(i/editor.columns)*30,i==editor.selected_key()?0xffff00:0xff88ff);
+            const int x=52+int(i%editor.columns)*33,y=152+int(i/editor.columns)*30;
+            const bool current=i==editor.selected_key();
+            if(current)box(x-15,y-3,30,22,selected_bg);
+            draw(label,x-display_text_width(label,lang)/2,y,current?accent:0xff88ff);
         }
+        box(40,318,560,1,rule);
         draw(tr(L"方向キー：選択　Z / Enter：決定　X / Esc：戻る",L"Arrows: select   Z/Enter: confirm   X/Esc: back",L"方向键：选择  Z / Enter：确认  X / Esc：返回",L"方向鍵：選擇  Z / Enter：確認  X / Esc：返回"),64,334);
     }else if(screen==Screen::SaveChoice||screen==Screen::Overwrite){
         draw(screen==Screen::Overwrite?tr(L"上書きしますか？",L"Overwrite Replay?",L"覆盖录像？",L"覆寫錄影？"):tr(L"このリプレイを保存しますか？",L"Save this replay?",L"保存这段录像？",L"儲存這段錄影？"),72,100);
@@ -1569,10 +2225,55 @@ void compose_replay_menu(App &app){
         draw(tr(L"再生準備中：",L"Preparing replay: ",L"正在准备回放：",L"正在準備重播：")+stage(seek.target),64,116,0xffff00);
         draw(std::to_wstring(seek.cursor*100/seek.boundary)+L"%",64,148);
         draw(tr(L"X / Esc：取り消す",L"X/Esc: cancel",L"X / Esc：取消",L"X / Esc：取消"),64,330);
+    }else if(screen==Screen::Browse){
+        const std::array<std::wstring_view,soew::replay_browse_columns> labels={tr(L"通常",L"Story",L"正作",L"正作"),L"Extra",tr(L"練習",L"Practice",L"练习",L"練習")};
+        for(std::size_t column=0;column<labels.size();++column){
+            const int x=24+int(column)*200,w=192;
+            const bool focused=column==app.replay_menu.browse_column();
+            const auto &items=app.replay_catalog.columns[column];
+            const auto cursor=app.replay_menu.browse_index(column);
+            const auto start=cursor/soew::replay_browse_rows*soew::replay_browse_rows;
+            shade(x,65,w,258,panel);
+            box(x,65,w,29,focused?selected_bg:panel);
+            box(x,93,w,1,focused?accent:rule);
+            draw(labels[column],x+12,71,focused?accent:muted);
+            if(items.size()>soew::replay_browse_rows){
+                const auto page=std::to_wstring(start/soew::replay_browse_rows+1)+L"/"+
+                    std::to_wstring((items.size()+soew::replay_browse_rows-1)/soew::replay_browse_rows);
+                draw(page,x+w-10-display_text_width(page,lang),71,muted);
+            }
+            if(items.empty())draw(tr(L"空き",L"None",L"空",L"空"),x+12,105,empty);
+            for(std::size_t i=start;i<std::min(start+soew::replay_browse_rows,items.size());++i){
+                const auto id=items[i].entry;
+                const auto &entry=id.legacy?app.replay_legacy[id.index]:app.replay_slots[id.index];
+                const auto &listing=entry.listing;
+                const int y=97+int(i-start)*37;
+                const bool current=focused&&i==cursor;
+                if(current){box(x+3,y,w-6,34,selected_bg);box(x+3,y,2,34,accent);}
+                else shade(x+3,y,w-6,34,panel);
+                const auto name=listing&&!listing->name.empty()?wide(listing->name):entry.path.stem().wstring();
+                draw(name,x+12,y+1,current?accent:0xffffff,id.legacy?168:142);
+                if(!id.legacy){
+                    const auto number=L"#"+(id.index<10?std::wstring(L"0"):std::wstring{})+std::to_wstring(id.index);
+                    draw(number,x+w-36,y+1,muted);
+                }
+                if(listing){
+                    const auto info=stage(listing->config.stage)+L"  "+wchar_t(L'A'+listing->config.shot)+L"   "+
+                        (listing->summary?status(listing->summary->outcome):tr(L"旧形式",L"Legacy",L"旧格式",L"舊格式"));
+                    draw(info,x+12,y+17,muted,168);
+                }else draw(tr(L"無効",L"Invalid",L"无效",L"無效"),x+12,y+17,0xff9999);
+            }
+        }
+        draw(app.replay_recording?tr(L"R：記録する",L"R: Recording ON",L"R：录像已开启",L"R：錄影已開啟"):tr(L"R：記録しない",L"R: Recording OFF",L"R：录像已关闭",L"R：錄影已關閉"),24,330,muted);
+        draw(tr(L"左右：モード　上下：選択　Z / Enter：決定　X / Esc：戻る",L"Left/Right: mode   Up/Down: select   Z/Enter: open   X/Esc: back",L"左右：模式  上下：选择  Z / Enter：确认  X / Esc：返回",L"左右：模式  上下：選擇  Z / Enter：確認  X / Esc：返回"),24,352,0xffffff,592);
     }else if(screen==Screen::Details){
+        box(40,60,560,101,panel);
+        box(40,161,560,1,rule);
+        box(322,185,278,58,panel);
+        box(40,304,560,1,rule);
         const auto &entry=selected.legacy?app.replay_legacy.at(selected.index):app.replay_slots.at(selected.index);
         if(entry.listing){const auto &l=*entry.listing;
-            draw(words::name(lang)+(l.name.empty()?entry.path.stem().wstring():wide(l.name)),64,68);
+            draw(words::name(lang)+(l.name.empty()?entry.path.stem().wstring():wide(l.name)),64,68,accent,512);
             auto start=stage(l.config.stage);
             if(l.practice){
                 soew::PracticeMenu setup;setup.spec=l.practice->spec;setup.capabilities=soew::practice_capabilities();
@@ -1582,14 +2283,21 @@ void compose_replay_menu(App &app){
                 start=std::wstring(tr(L"練習 / ",L"Practice / ",L"练习 / ",L"練習 / "))+start+L" / "+soew::practice_value(setup,row,lang);
                 draw(tr(L"シード：",L"Seed: ",L"种子：",L"種子：")+std::to_wstring(l.practice->spec.seed),64,172);
             }
-            draw(tr(L"開始地点：",L"Start Point: ",L"起点：",L"起點：")+start+tr(L"　タイプ ",L"   Shot ",L"  机体 ",L"  機體 ")+std::wstring(1,wchar_t(L'A'+l.config.shot)),64,92);
-            if(l.played_at){SYSTEMTIME date{};ULARGE_INTEGER raw{};raw.QuadPart=(l.played_at+11644473600ull)*10000000ull;FILETIME ft{raw.LowPart,raw.HighPart};
-                if(FileTimeToSystemTime(&ft,&date))draw(tr(L"日付 (UTC)：",L"Date (UTC): ",L"日期 (UTC)：",L"日期 (UTC)：")+std::to_wstring(date.wYear)+L"-"+std::to_wstring(date.wMonth)+L"-"+std::to_wstring(date.wDay),64,116);}
+            draw(tr(L"開始地点：",L"Start Point: ",L"起点：",L"起點：")+start+tr(L"　タイプ ",L"   Shot ",L"  机体 ",L"  機體 ")+std::wstring(1,wchar_t(L'A'+l.config.shot)),64,92,0xffffff,512);
+            if(l.played_at){
+                using namespace std::chrono;
+                const year_month_day date{floor<days>(sys_seconds{seconds{l.played_at}})};
+                if(date.ok())draw(tr(L"日付 (UTC)：",L"Date (UTC): ",L"日期 (UTC)：",L"日期 (UTC)：")+std::to_wstring(int(date.year()))+L"-"+std::to_wstring(unsigned(date.month()))+L"-"+std::to_wstring(unsigned(date.day())),64,116);}
             if(l.summary){const auto &sum=*l.summary;
                 draw(std::wstring(status(sum.outcome))+tr(L"　最終得点：",L"   Final Score: ",L"  最终得分：",L"  最終得分：")+std::to_wstring(std::uint64_t(sum.final_score)*10),64,140);
                 if(!l.practice){
-                    draw(tr(L"ステージ別得点",L"Stage Splits",L"各关得分",L"各關得分"),64,172,0xffff00);
-                    for(std::size_t i=0;i<sum.stage_scores.size();++i)if(sum.stage_scores[i])draw(stage(int(i))+L"   "+std::to_wstring(std::uint64_t(*sum.stage_scores[i])*10),64,194+int(i)*19);
+                    draw(tr(L"ステージ別得点",L"Stage Splits",L"各关得分",L"各關得分"),64,172,accent);
+                    for(std::size_t i=0;i<sum.stage_scores.size();++i)if(sum.stage_scores[i]){
+                        const auto score=std::to_wstring(std::uint64_t(*sum.stage_scores[i])*10);
+                        const auto y=194+int(i)*19;
+                        draw(stage(int(i)),64,y,muted);
+                        draw(score,288-display_text_width(score,lang),y);
+                    }
                 }
             }else draw(tr(L"旧形式 v1：結果とステージ別得点は未検証",L"Legacy v1: no verified result or splits",L"旧格式 v1：结果与各关得分未经验证",L"舊格式 v1：結果與各關得分未經驗證"),64,140);
             auto timing_value=std::wstring(tr(L"未記録",L"Not recorded",L"未记录",L"未記錄"));
@@ -1597,8 +2305,8 @@ void compose_replay_menu(App &app){
                 const auto tenths=static_cast<unsigned>(1000.0L*t->lost_ms/t->active_ms+0.5L);
                 timing_value=t->lost_ms&&!tenths?L"<0.1%":std::to_wstring(tenths/10)+L"."+std::to_wstring(tenths%10)+L"%";
             }
-            draw(tr(L"処理落ち：",L"Slowdown: ",L"处理落：",L"處理落：")+timing_value,332,194,0xffff00);
-            draw(tr(L"記録時の処理落ち（演出を除く）",L"Recording-time simulation loss",L"录制时丢失的模拟时间（不含演出）",L"錄影時丟失的模擬時間（不含演出）"),332,215);
+            draw(tr(L"処理落ち：",L"Slowdown: ",L"处理落：",L"處理落：")+timing_value,332,194,accent);
+            draw(tr(L"記録時の処理落ち（演出を除く）",L"Recording-time simulation loss",L"录制时丢失的模拟时间（不含演出）",L"錄影時丟失的模擬時間（不含演出）"),332,215,muted,260);
         }
         if(app.replay_menu.playback_stages()){
             const auto target=app.replay_menu.playback_stage();
@@ -1607,27 +2315,30 @@ void compose_replay_menu(App &app){
             draw(tr(L"方向キー：開始面　Z / Enter：再生　X / Esc：戻る",L"Arrows: start point   Z/Enter: play   X/Esc: back",L"方向键：起点  Z / Enter：回放  X / Esc：返回",L"方向鍵：起點  Z / Enter：重播  X / Esc：返回"),64,346);
         }else draw(tr(L"Z / Enter：再生　X / Esc：戻る",L"Z/Enter: play    X/Esc: back",L"Z / Enter：回放  X / Esc：返回",L"Z / Enter：重播  X / Esc：返回"),64,330);
     }else{
-        const auto page=app.replay_menu.page();const bool legacy=page>=soew::replay_menu_slot_pages;
-        draw(tr(L"ページ ",L"Page ",L"页码 ",L"頁碼 ")+std::to_wstring(page+1)+L" / "+std::to_wstring(app.replay_menu.page_count(app.replay_catalog)),40,57,0xffff00);
-        draw(tr(L"番号",L"Slot",L"栏位",L"欄位"),40,83);draw(tr(L"名前",L"Name",L"名字",L"名字"),104,83);draw(tr(L"結果",L"Result",L"结果",L"結果"),330,83);
+        const auto page=app.replay_menu.page();
+        const auto page_label=tr(L"ページ ",L"Page ",L"页码 ",L"頁碼 ")+std::to_wstring(page+1)+L" / "+std::to_wstring(soew::replay_menu_slot_pages);
+        draw(page_label,600-display_text_width(page_label,lang),57,muted);
+        box(32,79,576,23,panel);
+        draw(tr(L"番号",L"Slot",L"栏位",L"欄位"),40,83,muted);draw(tr(L"名前",L"Name",L"名字",L"名字"),104,83,muted);draw(tr(L"結果",L"Result",L"结果",L"結果"),330,83,muted);
         for(std::size_t row=0;row<10;++row){
-            const auto i=(page-(legacy?soew::replay_menu_slot_pages:0))*10+row;
-            if(legacy&&i>=app.replay_legacy.size())break;
-            const auto &e=legacy?app.replay_legacy[i]:app.replay_slots[i];
-            const auto color=row==app.replay_menu.row()?0xffff00u:0xffffffu;
+            const auto i=page*10+row;
+            const auto &e=app.replay_slots[i];
+            const bool current=row==app.replay_menu.row();
+            const auto color=current?accent:e.listing?0xffffff:empty;
             const int y=107+int(row)*20;
-            draw(legacy?L"V1":(i<10?L"0":L"")+std::to_wstring(i),40,y,color);
+            if(current){box(32,y-2,576,20,selected_bg);box(32,y-2,2,20,accent);}
+            else if(!(row&1))box(32,y-2,576,20,panel);
+            draw((i<10?L"0":L"")+std::to_wstring(i),40,y,current?accent:muted);
             auto name=e.listing?(e.listing->name.empty()?e.path.stem().wstring():wide(e.listing->name)):
                 std::wstring(e.status==soew::ReplaySlotStatus::Empty?tr(L"空き",L"None",L"空",L"空"):tr(L"無効",L"Invalid",L"无效",L"無效"));
-            if(!chinese_display(lang))while(jp::cell_width(name)>216)name.pop_back();
             draw(name,104,y,color,216);
             if(e.listing){
                 const auto &l=*e.listing;
                 const auto result=l.summary?status(l.summary->outcome):tr(L"旧形式・読取専用",L"Legacy / read only",L"旧格式 / 只读",L"舊格式 / 唯讀");
-                draw(l.practice?std::wstring(tr(L"練習 / ",L"Practice / ",L"练习 / ",L"練習 / "))+result:std::wstring(result),330,y,color);
+                draw(l.practice?std::wstring(tr(L"練習 / ",L"Practice / ",L"练习 / ",L"練習 / "))+result:std::wstring(result),330,y,color,270);
             }
         }
-        if(screen==Screen::Browse)draw(app.replay_recording?tr(L"R：記録する",L"R: Recording ON",L"R：录像已开启",L"R：錄影已開啟"):tr(L"R：記録しない",L"R: Recording OFF",L"R：录像已关闭",L"R：錄影已關閉"),40,322);
+        box(32,312,576,1,rule);
         draw(tr(L"左右：ページ切替　Z / Enter：選択　X / Esc：戻る",L"Left/Right: page   Z/Enter: select   X/Esc: back",L"左右：翻页  Z / Enter：选择  X / Esc：返回",L"左右：翻頁  Z / Enter：選擇  X / Esc：返回"),40,349);
     }
     if(!app.replay_menu.error().empty())draw(soew::replay_menu_error(app.replay_menu.error(),lang),40,377,0xff8888);
@@ -1640,13 +2351,83 @@ bool score_keys_released(){
 }
 void open_score_review(App &app,App::ScoreReview review,unsigned rank){
     app.score_review=review;app.review_rank=rank;app.score_review_armed=false;
-    app.score_clock.reset(GetTickCount64());app.stage_clock.reset(GetTickCount64());
+    app.score_clock.reset(host_ms());app.stage_clock.reset(host_ms());
     app.dialogue_hold.clear();app.mima_dialogue_tap.clear();app.z_input.clear();
 }
 void open_terminal_score_review(App &app,soew::NativeScoreEntry entry){
     open_score_review(app,App::ScoreReview::Terminal,entry.difficulty);
     app.pending_score.reset();app.score_signature={};
-    if(app.native_scores&&app.native_scores->qualifies(entry))app.pending_score=std::move(entry);
+    if(!app.run_assisted&&app.native_scores&&app.native_scores->qualifies(entry))app.pending_score=std::move(entry);
+}
+void test_live_assist_host(){
+    auto host=std::make_unique<App>();
+    auto &app=*host;
+    const auto check=[](bool pass){if(!pass)throw std::runtime_error("Live assist host test failed");};
+    check(!live_assist_controls(app)&&!practice_tools_available(app));
+    app.opening.skip();
+    check(!live_assist_controls(app)&&practice_tools_available(app)&&practice_tools_mode(app)==soew::PracticeToolsPanel::Mode::Setup);
+    app.menu.begin_practice_shot_select(1);
+    check(practice_tools_available(app)&&practice_tools_mode(app)==soew::PracticeToolsPanel::Mode::Setup);
+    app.menu.shot_screen=false;
+    app.practice_visible=true;
+    check(practice_tools_available(app));
+    app.practice_load.emplace();
+    check(!practice_tools_available(app));
+    app.practice_load.reset();
+    app.practice_visible=false;
+    app.stage_scene.emplace();
+    check(live_assist_controls(app)&&practice_tools_available(app)&&practice_tools_mode(app)==soew::PracticeToolsPanel::Mode::Live);
+    using P=soew::PracticeToolsPanel;
+    app.practice_session.emplace(soew::PracticeSpec{});
+    check(practice_tools_mode(app)==P::Mode::Practice);
+    app.practice_session.reset();
+    check(app.practice_tools.toggle(true,false,P::Mode::Practice));
+    app.menu.language=soew::Language::English;
+    constexpr std::uint32_t backdrop=0xc0a080;
+    Frame overlay{640,400,std::vector<std::uint32_t>(640*400,backdrop)};
+    const auto pixel=[&](int x,int y){return overlay.pixels[y*overlay.w+x];};
+    const int speed_knob=P::speed_track.position(4,1,12);
+    draw_practice_tools(overlay,app);
+    check(pixel(P::base.left-1,P::base.top)==backdrop);
+    check(pixel(P::base.left,P::base.top)==0x302820);
+    check(pixel(speed_knob,P::rows_y+8)==app.unselected_color);
+    app.practice_tools.focus=P::speed_row;
+    check(app.practice_tools.adjust(1));
+    std::fill(overlay.pixels.begin(),overlay.pixels.end(),backdrop);
+    draw_practice_tools(overlay,app);
+    check(pixel(speed_knob,P::rows_y+8)==0x797180);
+    check(pixel(P::speed_track.position(5,1,12),P::rows_y+8)==app.selected_color);
+    check(app.practice_tools.toggle(true,false,P::Mode::Practice));
+    check(!app.practice_tools.open&&app.practice_tools.options.speed==5);
+    app.practice_tools.options={};
+    app.stage_scene->paused=true;
+    check(!live_assist_controls(app)&&!practice_tools_available(app));
+    app.stage_scene->paused=false;
+    app.replay_playback.emplace();
+    check(!live_assist_controls(app)&&!practice_tools_available(app)&&app.stage_scene->practice_assist.tools==0);
+    app.replay_playback.reset();
+    app.recorder.emplace();
+    check(app.recorder->tick(0,false));
+    app.practice_assist.open=true;
+    app.practice_assist.toggle_row(soew::PracticeAssist::tool_rows);
+    apply_live_assists(app);
+    check(!app.run_assisted&&app.recorder->can_save());
+    app.native_scores.emplace(fs::current_path());
+    const soew::NativeScoreEntry score{"",1,0,0,100000,false,1};
+    open_terminal_score_review(app,score);
+    check(app.pending_score.has_value()&&!live_assist_controls(app)&&!practice_tools_available(app));
+    app.score_review=App::ScoreReview::None;
+    app.practice_assist.toggle(soew::PracticeTool::Invincible);
+    apply_live_assists(app);
+    check(app.run_assisted&&!app.recorder&&app.stage_scene->practice_assist.enabled(soew::PracticeTool::Invincible));
+    app.stage_scene.emplace(); // The next stage has a new scene.
+    apply_live_assists(app);
+    check(app.stage_scene->practice_assist.enabled(soew::PracticeTool::Invincible));
+    app.practice_assist.toggle(soew::PracticeTool::Invincible);
+    apply_live_assists(app);
+    check(app.run_assisted&&app.stage_scene->practice_assist.tools==0);
+    open_terminal_score_review(app,score);
+    check(!app.pending_score&&app.score_review==App::ScoreReview::Terminal);
 }
 void finish_score_flow(App &app,soew::ReplaySaveOrigin origin){
     app.score_review=App::ScoreReview::None;app.pending_score.reset();
@@ -1659,7 +2440,7 @@ void handle_live_death_result(App &app){
 }
 void release_score_controls(App &app){
     app.score_review=App::ScoreReview::None;app.score_release=true;
-    app.stage_clock.reset(GetTickCount64());app.z_input.clear();
+    app.stage_clock.reset(host_ms());app.z_input.clear();
 }
 bool intercept_live_game_over(App &app,soew::ReplayStepStatus status){
     if(app.replay_playback||app.practice_session)return false;
@@ -1701,7 +2482,7 @@ void start_stage5_ending(App &app){
     const bool good=!extra&&s.stage5_result&&s.stage5_result->good_ending;
     const soew::NativeScoreEntry entry{"",run.rank,run.shot_type,run.continues_used,s.score_core.score,good,
         extra&&!cleared?soew::NativeScoreEntry::extra_stage:soew::NativeScoreEntry::all_stages};
-    if(app.native_scores&&!app.replay_playback){
+    if(app.native_scores&&!app.replay_playback&&!app.run_assisted){
         const auto status=cleared?app.native_scores->record_extra_clear(entry.shot_type):
             good?app.native_scores->record_good_clear(entry.shot_type):soew::NativeScoreStore::Status::Ok;
         if(status!=soew::NativeScoreStore::Status::Ok)app.settings_warning="Could not save the native clear record";
@@ -1711,17 +2492,30 @@ void start_stage5_ending(App &app){
     soew::EndingSurfaceHooks hooks;
     const auto language=app.menu.language;
     hooks.read_asset=[&app,language](std::string_view name){
-        return read(name.ends_with(".TXT") ? soew::locale_asset(app.assets_root,language,name) : app.assets_root/fs::path(name));
+        return read(name.ends_with(".TXT") ? soew::locale_asset(app.assets_root,soew::simulation_language(language),name) : app.assets_root/fs::path(name));
     };
-    if(soew::is_chinese(language)&&app.chinese_text)
-        hooks.chinese_line=[&app,language](std::string_view asset,std::size_t record){return app.chinese_text->line(language,asset,record);};
+    if(soew::is_chinese(language))
+        hooks.translated_line=[&app,language](std::string_view asset,std::size_t record)->std::optional<std::string_view>{
+            const auto *pack=asset=="END3.TXT"?(app.chinese_text?&*app.chinese_text:nullptr):app.story_translation();
+            if(pack)return pack->line(language,asset,record);
+            return std::nullopt;
+        };
+    else if(language==soew::Language::English&&app.wiki_english_story)
+        hooks.translated_line=[](std::string_view asset,std::size_t record)->std::optional<std::string_view>{
+            if(asset=="END1.TXT")return soew::english_story::bad.at(record);
+            if(asset=="END2.TXT")return soew::english_story::good.at(record);
+            return std::nullopt;
+        };
     hooks.draw_text=[language](soew::EndingSurface &out,soew::EndingSurfaceText encoding,std::string_view text,int x,int y,std::uint8_t ink){
         std::wstring wide;
         if(encoding==soew::EndingSurfaceText::Cp932)wide=cp932(text);
         else wide=soew::wide_utf8(text);
         Frame mask{640,400,std::vector<std::uint32_t>(640*400)};
-        display_text(mask,wide,x,y,0xffffff,language);
-        const int width=soew::is_chinese(language)?display_text_width(wide,language):int(wide.size())*16;
+        // With no separate story pack, draw the original CP932 text using
+        // the same font and spacing as the Japanese/English narrative.
+        const auto text_language=encoding==soew::EndingSurfaceText::Cp932?soew::simulation_language(language):language;
+        display_text(mask,wide,x,y,0xffffff,text_language);
+        const int width=soew::is_chinese(text_language)?display_text_width(wide,text_language):int(wide.size())*16;
         for(int py=std::max(0,y);py<std::min(400,y+16);++py)
             for(int px=std::max(0,x);px<std::min(640,x+width);++px)
                 if(mask.pixels[py*640+px])out.put_pixel(px,py,ink);
@@ -1755,15 +2549,15 @@ void apply_next_stage(App &app){
         auto next=app.stage_scene->next_stage();
         if(next.stage==4&&(app.replay_playback?app.replay_playback->config.stage5_mainline:app.stage5_mainline))next.enable_stage5_preview();
         if(app.recorder)app.recorder->next_stage();
-        cancel_gameplay_audio(app);app.stage_scene=std::move(next);app.stage_entry_release=true;app.z_input.clear();app.stage_clock.reset(GetTickCount64());app.gameplay_audio_attempted=-1;sync_gameplay_bgm(app,app.smoke||(app.focused&&!app.minimized&&!app.resizing));app.notice=app.tr(L"ステージ開始　Esc：メニュー　P：一時停止",L"Stage entry | Esc menu | P pause",L"关卡开始 | Esc：菜单 | P：暂停",L"關卡開始 | Esc：選單 | P：暫停");
+        cancel_gameplay_audio(app);app.stage_scene=std::move(next);app.stage_entry_release=true;app.z_input.clear();app.stage_clock.reset(host_ms());app.gameplay_audio_attempted=-1;sync_gameplay_bgm(app,app.smoke||(app.focused&&!app.minimized&&!app.resizing));app.notice=app.tr(L"ステージ開始　Esc：メニュー　P：一時停止",L"Stage entry | Esc menu | P pause",L"关卡开始 | Esc：菜单 | P：暂停",L"關卡開始 | Esc：選單 | P：暫停");
     }
     catch(const std::exception &e){app.stage_scene->transition_error=e.what();std::cerr<<"Stage transition failed: "<<e.what()<<'\n';app.notice=app.tr(L"ステージを切り替えられませんでした。直前の画面を保持しています",L"Stage transition failed; previous scene retained",L"无法切换关卡，已保留原场景",L"無法切換關卡，已保留原場景");}
 }
 bool practice_keys_released(){for(int key:{VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_NUMPAD8,VK_NUMPAD2,VK_NUMPAD4,VK_NUMPAD6,VK_NUMPAD1,VK_NUMPAD3,VK_NUMPAD7,VK_NUMPAD9,int('Z'),int('X'),VK_SPACE,VK_RETURN,VK_ESCAPE,VK_PRIOR,VK_NEXT,int('R'),int('Q')})if(GetAsyncKeyState(key)&0x8000)return false;return true;}
-void reset_practice_to_menu(App &app,const std::string &warning){app.practice_retry=app.practice_retry_release=false;stop_gameplay_bgm(app);app.stage_scene.reset();app.recorder.reset();app.practice_session.reset();app.practice_builder.reset();app.practice_result=app.practice_escape=false;app.practice_visible=true;app.practice_choice=0;app.practice_menu.allowed=false;app.practice_menu.warning=warning;app.z_input.clear();app.stage_clock.reset(GetTickCount64());app.menu.shot_screen=false;app.menu_visible=true;app.notice=soew::practice_warning(warning,app.menu.language);}
+void reset_practice_to_menu(App &app,const std::string &warning){app.practice_retry=app.practice_retry_release=false;stop_gameplay_bgm(app);app.stage_scene.reset();app.recorder.reset();app.practice_session.reset();app.practice_builder.reset();app.practice_result=app.practice_escape=false;app.practice_visible=true;app.practice_choice=0;app.practice_panel.open(app.practice_menu,soew::PracticePanel::Page::Setup);app.practice_menu.allowed=false;app.practice_menu.warning=warning;app.z_input.clear();app.stage_clock.reset(host_ms());app.menu.shot_screen=false;app.menu_visible=true;app.notice=soew::practice_warning(warning,app.menu.language);}
 void save_practice(App &app){if(app.practice_store&&!app.practice_store->save(app.practice_menu.spec)){app.practice_menu.warning=app.practice_store->warning;app.notice=app.tr(L"練習設定を保存できませんでした",L"Practice settings could not be saved",L"无法保存练习设置",L"無法儲存練習設定");}}
-void begin_practice(App &app,const soew::PracticeSpec &spec){
-    app.practice_started=GetTickCount64();
+void begin_practice(App &app,const soew::PracticeSpec &spec,bool fast_retry=false){
+    app.practice_started=host_ms();
     if(app.practice_load||app.practice_builder||app.practice_audio_load){app.practice_menu.warning="Previous request is still cancelling";return;}
     const bool retry=app.stage_scene&&app.practice_session;
     const auto root=app.assets_root;const auto recipe=spec;const bool reduced=app.menu.reduced;const auto language=soew::simulation_language(app.menu.language);app.practice_load_cancelled=false;
@@ -1773,19 +2567,20 @@ void begin_practice(App &app,const soew::PracticeSpec &spec){
     app.dialogue_hold.clear();app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
     try{
         if(app.smoke)app.practice_builder.emplace(root,recipe,soew::practice_checkpoint(recipe),seed,reduced,language);
-        else app.practice_load.emplace(std::async(std::launch::async,[root,recipe,seed,reduced,language](){return soew::PracticeBuilder(root,recipe,soew::practice_checkpoint(recipe),seed,reduced,language);}));
+        else app.practice_load.emplace(prepare_on_host([root,recipe,seed,reduced,language](){return soew::PracticeBuilder(root,recipe,soew::practice_checkpoint(recipe),seed,reduced,language);}));
     }catch(const std::exception&e){app.practice_menu.warning=e.what();app.notice=soew::practice_warning(e.what(),app.menu.language);return;}
     // The request now owns its seed and worker. Only accepted attempts replace the recording.
     app.recorder.reset();app.recording_timing={};cancel_gameplay_audio(app);app.gameplay_audio_attempted=-1;
     app.practice_audio_started=false;app.practice_bgm_measure=0;app.practice_retry=retry;
-    if(!retry){app.practice_visible=true;app.practice_result=app.practice_escape=false;app.practice_choice=0;}
+    app.fast_retry_left=0;app.skip_retry_intro=fast_retry;app.lock_timer_frames=0;
+    if(!retry){app.practice_visible=true;app.practice_result=app.practice_escape=false;app.practice_choice=0;app.practice_assist.info=app.menu.show_more_info;}
     app.z_input.clear();
     if(app.stage_scene)app.stage_scene->paused=true;
     if(app.audio.active())app.audio.pause(true);
     if(!retry)save_practice(app);
     app.notice.clear();
 }
-void advance_practice(App &app){
+void advance_practice(App &app,bool at_page_cut=false){
     if(app.practice_audio_load&&app.practice_load_cancelled){if(app.practice_audio_load->wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;try{app.practice_audio_load->get();}catch(const std::exception&){}app.practice_audio_load.reset();app.practice_audio_started=false;app.practice_load_cancelled=false;return;}
     if(app.practice_load){if(app.practice_load->wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         try{auto ready=app.practice_load->get();app.practice_load.reset();if(app.practice_load_cancelled){app.practice_load_cancelled=false;return;}app.practice_builder.emplace(std::move(ready));}
@@ -1794,6 +2589,11 @@ void advance_practice(App &app){
     const auto status=app.practice_builder->advance(256);
     if(status==soew::PracticeBuilder::Status::Preparing)return;
     if(status!=soew::PracticeBuilder::Status::Ready){const auto error=app.practice_builder->error();reset_practice_to_menu(app,error);return;}
+    const auto fade_into_practice=[&]{
+        if(at_page_cut||app.smoke||app.async_practice_test||app.practice_retry)return false;
+        transition_page(app,[&app]{advance_practice(app,true);});
+        return true;
+    };
     std::optional<AudioPreview::Prepared> prepared_audio;
     if(!app.smoke&&app.gameplay_audio_enabled){
         drain_gameplay_audio(app);if(app.gameplay_audio_load)return;
@@ -1801,20 +2601,22 @@ void advance_practice(App &app){
             const auto &r=app.practice_builder->recipe();const auto *s=app.practice_builder->scene();
             const int track=scene_music_track(*s);
             if(app.retry_probe.waiting)app.retry_probe.audio=RetryHostProbe::Clock::now();
-            app.practice_audio_track=track;const std::span<const std::byte> song=app.menu.music==2?app.midi_songs.at(track):app.songs.at(track),font=app.menu.music==2?std::span<const std::byte>(app.soundfont):std::span<const std::byte>{},effects=app.effect_bank,carrier=app.songs.at(track);const bool off=app.menu.music==0,silent=app.audio_test_silent;const auto measure=soew::practice_music_measure(r);
+            app.practice_audio_track=track;const std::span<const std::byte> song=app.menu.music==2?app.midi_songs.at(track):app.songs.at(track),font=app.menu.music==2?std::span<const std::byte>(app.soundfont):std::span<const std::byte>{},effects=app.effect_bank,carrier=app.songs.at(track);const bool off=app.menu.music==0,silent=app.audio_test_silent,akyu=app.menu.plays_akyu();const auto measure=akyu?0:soew::practice_music_measure(r);
             app.practice_audio_cancel=std::make_shared<std::atomic_bool>(false);const auto cancel=app.practice_audio_cancel;
             const bool allow_checkpoint=!app.retry_probe.force_exact;
-            try{app.practice_audio_load.emplace(std::async(std::launch::async,[song,font,effects,carrier,off,silent,measure,cancel,allow_checkpoint](){return AudioPreview::prepare(song,silent,font,effects,carrier,off,measure,cancel.get(),allow_checkpoint);}));app.practice_audio_started=true;}catch(const std::exception&e){reset_practice_to_menu(app,e.what());}return;
+            const auto levels=app.menu.audio_levels;
+            try{app.practice_audio_load.emplace(prepare_on_host([song,font,effects,carrier,off,silent,measure,cancel,allow_checkpoint,akyu,levels](){return AudioPreview::prepare(song,silent,font,effects,carrier,off,measure,cancel.get(),allow_checkpoint,akyu,levels);}));app.practice_audio_started=true;}catch(const std::exception&e){reset_practice_to_menu(app,e.what());}return;
         }
         if(!app.practice_audio_load)return;
         if(app.practice_audio_load->wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
         if(app.practice_retry&&!app.focused&&app.retry_probe.mode<0)return; // Remain on the paused frame until focus returns.
+        if(fade_into_practice())return;
         try{prepared_audio.emplace(app.practice_audio_load->get());}catch(const std::exception&e){app.practice_audio_load.reset();app.practice_audio_started=false;reset_practice_to_menu(app,e.what());return;}app.practice_audio_load.reset();
         if(app.practice_load_cancelled){app.practice_builder.reset();app.practice_audio_started=false;app.practice_load_cancelled=false;return;}
         if(!*prepared_audio){const auto error=prepared_audio->error();reset_practice_to_menu(app,error);return;}
-    }
+    }else if(fade_into_practice())return;
     if(app.retry_probe.waiting)app.retry_probe.device=RetryHostProbe::Clock::now();
-    std::cout<<"practice_prepare_ms="<<GetTickCount64()-app.practice_started<<" updates="<<app.practice_builder->prepared_ticks()<<'\n';
+    std::cout<<"practice_prepare_ms="<<host_ms()-app.practice_started<<" updates="<<app.practice_builder->prepared_ticks()<<'\n';
     const auto recipe=app.practice_builder->recipe();const auto seed=app.practice_builder->seed();auto next=app.practice_builder->release();
     // Practice audio always publishes to the same fixed WinMM format. Reuse
     // the title device on entry too; publish still replaces every PCM buffer.
@@ -1822,16 +2624,19 @@ void advance_practice(App &app){
     if(!replace_output)stop_gameplay_bgm(app);
     app.practice_retry_release=app.practice_retry&&!app.smoke;app.practice_retry=false;app.last_paint_practice=false;
     app.stage_scene.emplace(std::move(*next));app.practice_session.emplace(recipe,soew::practice_checkpoint(recipe),seed);app.practice_builder.reset();app.practice_result=app.practice_escape=false;app.practice_visible=false;
+    app.hud_input=0;
+    app.run_assisted=false;
     app.stage_scene->sound.enabled=app.menu.music!=0;
     app.stage_scene->sound_output=[&app](unsigned id){if(app.gameplay_audio_enabled&&app.menu.music!=0&&!app.effect_bank.empty()&&app.audio.active()&&!app.audio.effect(id))audio_error(app);};
-    app.stage_entry_release=true;app.z_input.clear();app.stage_clock.reset(GetTickCount64());app.gameplay_audio_attempted=-1;
-    arm_stage_intro(app,recipe.section==soew::PracticeSection::StageStart);
+    app.stage_entry_release=true;app.z_input.clear();app.stage_clock.reset(host_ms());app.scroll_phase=soew::scroll_subpixels;app.motion_before.stage=-1;app.gameplay_audio_attempted=-1;
+    arm_stage_intro(app,recipe.section==soew::PracticeSection::StageStart&&!app.skip_retry_intro);
+    app.skip_retry_intro=false;
     app.practice_bgm_measure=soew::practice_music_measure(recipe);
     const bool practice_window_enabled=(app.smoke||app.retry_probe.mode>=0||app.focused)&&!app.minimized&&!app.resizing;
-    if(prepared_audio){const bool paused=app.stage_intro.active()||!practice_window_enabled;if(!app.audio.publish(std::move(*prepared_audio),WAVE_MAPPER,paused,replace_output)){const auto error=app.audio.error();reset_practice_to_menu(app,error);return;}app.gameplay_audio_attempted=app.practice_audio_track;app.loaded_track=app.practice_audio_track;app.playing_track=app.menu.music==0?-1:app.practice_audio_track;app.midi_mode=app.menu.music==2;app.fm_enabled=app.menu.music!=0;++app.gameplay_audio_starts;app.practice_bgm_measure=0;app.practice_audio_started=false;}
+    if(prepared_audio){const bool paused=app.stage_intro.active()||!practice_window_enabled;if(!app.audio.publish(std::move(*prepared_audio),WAVE_MAPPER,paused,replace_output)){const auto error=app.audio.error();reset_practice_to_menu(app,error);return;}app.gameplay_audio_attempted=app.practice_audio_track;app.loaded_track=app.practice_audio_track;app.playing_track=app.menu.music==0?-1:app.practice_audio_track;publish_akyu(app,app.playing_track);app.midi_mode=app.menu.music==2;app.fm_enabled=app.menu.music!=0;++app.gameplay_audio_starts;app.practice_bgm_measure=0;app.practice_audio_started=false;}
     if(app.replay_recording&&(app.settings_enabled||app.smoke||(app.async_practice_test&&app.retry_probe.mode<0))){
         auto recorded=recipe;recorded.seed=seed;
-        const auto config=soew::practice_replay_config(recorded,app.menu.music,app.menu.reduced,app.menu.autofire);
+        const auto config=soew::practice_replay_config(recorded,app.menu.replay_music(),app.menu.reduced,app.menu.autofire);
         app.recorder.emplace(config,soew::NativeReplayPractice{recorded,app.stage_scene->language,soew::practice_replay_start_digest(*app.stage_scene),soew::practice_start_rule(recorded)});
     }
     app.last_practice_seed=seed;
@@ -1847,9 +2652,88 @@ void advance_practice(App &app){
             app.tr(L" | R：同じシードで再挑戦",L" | R: retry same seed",L" | R：用相同种子重试",L" | R：用相同種子重試"))+
         app.tr(L" | Esc：メニュー",L" | Esc: menu",L" | Esc：菜单",L" | Esc：選單");
 }
-void leave_practice(App &app,bool title){app.practice_retry_release=app.last_paint_practice=false;stop_gameplay_bgm(app);app.stage_scene.reset();app.recorder.reset();app.practice_session.reset();app.practice_builder.reset();app.practice_result=app.practice_escape=false;app.practice_visible=!title;app.practice_menu.allowed=false;app.menu.selected=6;app.menu.allowed=false;app.menu.shot_screen=false;app.z_input.clear();app.menu_visible=true;start_preview(app,0);}
+void leave_practice(App &app,bool title){app.practice_retry_release=app.last_paint_practice=false;stop_gameplay_bgm(app);app.stage_scene.reset();app.recorder.reset();app.practice_session.reset();app.practice_builder.reset();app.practice_result=app.practice_escape=false;app.practice_visible=!title;if(!title)app.practice_panel.open(app.practice_menu,soew::PracticePanel::Page::Setup);app.practice_menu.allowed=false;app.menu.selected=6;app.menu.allowed=false;app.menu.shot_screen=false;app.z_input.clear();app.menu_visible=true;start_preview(app,0);}
+void update_practice_panel(App &app,unsigned input){
+    using A=soew::PracticeMenu::Action;
+    auto &m=app.practice_menu;
+    auto &panel=app.practice_panel;
+    const auto before=m.spec;
+    const auto action=panel.update(m,input);
+    if(action==A::Start)begin_practice(app,m.spec);
+    else if(action==A::Back){app.practice_visible=false;app.menu.begin_practice_shot_select(panel.shot);}
+    else if(action==A::NewSeed){m.spec.seed=std::random_device{}();save_practice(app);}
+    else if(m.spec!=before)save_practice(app);
+}
+bool practice_pointer_captured(const App &app){return app.practice_drag.window||app.practice_panel.slider_drag||app.practice_tools.slider_drag;}
+void clear_practice_capture(App &app){
+    app.practice_drag.end();app.practice_tools.slider_drag.reset();
+    if(app.practice_panel.end_slider(app.practice_menu))save_practice(app);
+}
+void end_practice_drag(HWND hwnd,App &app){
+    clear_practice_capture(app);
+    if(GetCapture()==hwnd)ReleaseCapture();
+}
+void start_practice_drag(HWND hwnd,App &app,soew::PracticeWindow &window,soew::PracticeBounds base,soew::PracticePoint point,int shadow=0){
+    app.practice_drag.begin(window,base,point,shadow);
+    SetCapture(hwnd);
+}
+soew::PracticePoint message_point(LPARAM l){return {static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};}
+std::optional<soew::PracticePoint> practice_mouse(HWND hwnd,const App &app,soew::PracticePoint point,bool captured=false){
+    RECT client{};GetClientRect(hwnd,&client);
+    const auto v=fit(client.right,client.bottom,app.crt);
+    return soew::practice_pointer({v.x,v.y,v.x+v.w,v.y+v.h},point,captured);
+}
+void practice_tools_boundary(HWND hwnd,App &app){
+    if(practice_pointer_captured(app)||GetCapture()==hwnd)end_practice_drag(hwnd,app);
+    if(app.title_demo){title_demo_activity(app);app.title_demo->clock.reset(host_ms());}
+    if(app.stage_scene){
+        app.hud_input=0;
+        app.stage_clock.reset(host_ms());app.locked_clock={};app.recording_timing.boundary();
+        app.z_input.clear();app.dialogue_hold.clear();
+        app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
+        app.stage_entry_release=true;
+        if(app.practice_tools.open&&!app.audio.pause(true))audio_error(app);
+    }
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+void caption(HWND hwnd,const App &app);
+void activate_practice_tool_row(HWND hwnd,App &app,int index,int delta=1){
+    using P=soew::PracticeToolsPanel;using K=P::Kind;
+    auto &panel=app.practice_tools;
+    if(!panel.available_row(index))return;
+    panel.focus=index;
+    const auto row=panel.row(index);
+    switch(row.kind){
+    case K::Tool:app.practice_assist.toggle_row(row.index);break;
+    case K::Option:panel.options.toggle(soew::PracticeAdvanced::Option(row.index));save_settings(app);break;
+    case K::Retry:
+        if(panel.close())save_settings(app);
+        practice_tools_boundary(hwnd,app);
+        begin_practice(app,app.practice_session->recipe);break;
+    case K::FreeSpeed:panel.toggle_free_speed();save_settings(app);break;
+    case K::Speed:
+    case K::Apply:panel.apply_speed();save_settings(app);break;
+    case K::Language:
+    case K::Setting:
+        panel.apply_menu_row(app.menu,row,delta);
+        if(app.stage_scene)app.stage_scene->set_hitbox_mode(app.menu.hitboxes);
+        save_settings(app);caption(hwnd,app);break;
+    case K::ReactionMode:panel.reaction.release=!panel.reaction.release;panel.reaction.reset_series();break;
+    case K::ReactionProgress:panel.reaction.progress=!panel.reaction.progress;panel.reaction.reset_series();break;
+    case K::Trials:break;
+    case K::ReactionStart:{
+        static std::mt19937 random{std::random_device{}()};
+        panel.reaction_now=host_us();
+        panel.reaction.begin(panel.reaction_now,std::uniform_int_distribution<unsigned>(1200,3500)(random)*1000ull);break;
+    }
+    }
+}
 bool set_fullscreen(HWND hwnd,App &app,bool enabled){
     if(enabled==app.window_fullscreen)return true;
+#ifdef __EMSCRIPTEN__
+    browser_fullscreen(enabled);
+    return true;
+#else
     const auto changed=[](HWND window,LONG_PTR style){SetLastError(0);return SetWindowLongPtrW(window,GWL_STYLE,style)!=0||GetLastError()==0;};
     constexpr UINT refresh=SWP_FRAMECHANGED|SWP_NOOWNERZORDER|SWP_NOACTIVATE;
     if(enabled){
@@ -1872,8 +2756,9 @@ bool set_fullscreen(HWND hwnd,App &app,bool enabled){
         }
         SetWindowPos(hwnd,nullptr,0,0,0,0,refresh|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER);
     }
-    app.window_fullscreen=enabled;app.dialogue_hold.clear();app.stage_clock.reset(GetTickCount64());
+    app.window_fullscreen=enabled;app.dialogue_hold.clear();app.stage_clock.reset(host_ms());
     return true;
+#endif
 }
 void caption(HWND hwnd, const App &app) {
     const auto lang=app.menu.language;
@@ -1885,7 +2770,6 @@ void caption(HWND hwnd, const App &app) {
     if(const auto status=app.audio_status(lang);*status)title+=L" | "+std::wstring(status);
     if(!app.settings_warning.empty())title+=L" | "+soew::settings_warning_text(lang,app.settings_warning);
     title+=app.tr(L" | F2：画面比率　F8：リプレイ",L" | F2: aspect   F8: Open Replay",L" | F2：画面比例  F8：打开录像",L" | F2：畫面比例  F8：開啟錄影");
-    if(app.legacy_content)title+=L" | "+std::wstring(soew::text::legacy_content(lang));
     SetWindowTextW(hwnd,title.c_str());
 }
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
@@ -1902,12 +2786,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     case WM_SYSKEYUP: case WM_KEYUP:
         if(app->title_demo&&w<256&&app->title_demo->consumed_keys.test(w)){
             app->title_demo->consumed_keys.reset(w);
-            release_title_demo_menu(*app,title_demo_foreground(hwnd,*app),GetTickCount64());
+            release_title_demo_menu(*app,title_demo_foreground(hwnd,*app),host_ms());
             if(message==WM_KEYUP)return 0;
         }
         if(message==WM_SYSKEYUP||(title_demo_active(*app)&&!title_demo_plain_key(w)))break;
         if(title_demo_active(*app))return 0;
         if(app->stage_scene&&app->stage_intro.active())return 0;
+        if(app->practice_tools.open)return 0;
         if(w=='Z'){app->dialogue_hold.clear();app->mima_dialogue_tap.event(live_mima_tap_dialogue(*app),false);}
         if(app->replay_menu.active()&&(app->smoke||practice_keys_released()))app->replay_menu.update(0,app->replay_catalog);
         if(app->stage_scene&&w=='Z')app->z_input.event(false,shot_mode(*app));
@@ -1918,6 +2803,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(practice_keys_released())app->practice_menu.update(0);
         return 0;
     case WM_KILLFOCUS:
+        if(practice_pointer_captured(*app))end_practice_drag(hwnd,*app);
+        if(!app->replay_playback)app->hud_input=0;
+        InvalidateRect(hwnd,nullptr,FALSE);
         app->recording_timing.boundary();
         app->staff_music_poll=0;
         app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
@@ -1925,32 +2813,65 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(!title_demo_active(*app))save_settings(*app);
         if(app->title_demo){
             title_demo_activity(*app);
-            app->title_demo->clock.reset(GetTickCount64());
+            app->title_demo->clock.reset(host_ms());
             app->title_demo->reconcile_keys=true;
         }
         app->z_input.clear();
         if(!app->audio.pause(true))audio_error(*app);
-        app->focused=false;app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());app->menu.allowed=false;app->practice_menu.allowed=false;return 0;
+        app->focused=false;app->clock.reset(host_ms());app->score_clock.reset(host_ms());app->menu.allowed=false;app->practice_menu.allowed=false;return 0;
     case WM_SETFOCUS:
         app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
-        if(app->title_demo)app->title_demo->clock.reset(GetTickCount64());
-        app->focused=true;app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());app->menu.allowed=false;app->practice_menu.allowed=false;app->z_input.clear();return 0;
+        if(app->title_demo)app->title_demo->clock.reset(host_ms());
+        app->focused=true;app->clock.reset(host_ms());app->score_clock.reset(host_ms());app->menu.allowed=false;app->practice_menu.allowed=false;app->z_input.clear();return 0;
     case WM_ENTERSIZEMOVE:
         app->recording_timing.boundary();
-        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());}
+        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(host_ms());}
         app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
-        app->dialogue_hold.clear();app->resizing=true;app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());return 0;
+        app->dialogue_hold.clear();app->resizing=true;app->clock.reset(host_ms());app->score_clock.reset(host_ms());return 0;
     case WM_EXITSIZEMOVE:
-        if(app->title_demo)app->title_demo->clock.reset(GetTickCount64());
-        app->resizing=false;app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());return 0;
+        if(app->title_demo)app->title_demo->clock.reset(host_ms());
+        app->resizing=false;app->clock.reset(host_ms());app->score_clock.reset(host_ms());return 0;
     case WM_CHAR: case WM_DEADCHAR:
         if(title_demo_active(*app)||app->ending_player||app->score_review!=App::ScoreReview::None)return 0;
         break;
     case WM_KEYDOWN: {
         ++app->keys;
         const bool repeat=(l & (1LL<<30))!=0;
+        if(app->page_transition.active())return 0;
         if(title_demo_keydown(hwnd,*app,w,repeat))return 0;
         if(title_demo_active(*app))break;
+        if(w==VK_F12){
+            const bool commit=app->practice_tools.open&&app->practice_tools.speed_dirty();
+            if(app->practice_tools.toggle(practice_tools_available(*app),repeat,practice_tools_mode(*app))){
+                if(commit)save_settings(*app);
+                practice_tools_boundary(hwnd,*app);
+            }
+            return 0;
+        }
+        if(!repeat&&practice_pointer_captured(*app))end_practice_drag(hwnd,*app);
+        if(app->practice_tools.open){
+            using P=soew::PracticeToolsPanel;
+            auto &panel=app->practice_tools;
+            if(w==VK_ESCAPE||w=='X'){
+                if(!repeat){if(panel.close())save_settings(*app);practice_tools_boundary(hwnd,*app);}
+            }else if(panel.reaction.active())return 0;
+            else if(w==VK_UP||w==VK_NUMPAD8)panel.navigate(-1);
+            else if(w==VK_DOWN||w==VK_NUMPAD2)panel.navigate(1);
+            else if(w==VK_LEFT||w==VK_NUMPAD4||w==VK_RIGHT||w==VK_NUMPAD6){
+                const int delta=(w==VK_LEFT||w==VK_NUMPAD4)?-1:1;
+                if(panel.row(panel.focus).kind==P::Kind::Setting){
+                    if(!repeat)activate_practice_tool_row(hwnd,*app,panel.focus,delta);
+                }else panel.adjust(delta);
+            }
+            else if(!repeat){
+                if(w==VK_RETURN||w=='Z')activate_practice_tool_row(hwnd,*app,panel.focus);
+                else if(w=='R'&&panel.mode==P::Mode::Practice)activate_practice_tool_row(hwnd,*app,P::retry_row);
+                else if(w>=VK_F1&&w<=VK_F7)activate_practice_tool_row(hwnd,*app,int(w-VK_F1));
+                else if(w=='U')activate_practice_tool_row(hwnd,*app,7);
+            }
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
         if(app->stage_scene&&app->stage_intro.active())return 0;
         if(app->score_review!=App::ScoreReview::None){
             using Review=App::ScoreReview;using Key=soew::ScoreSignature::Key;
@@ -2003,34 +2924,65 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(app->practice_visible){
             if(repeat)return 0;
             auto &m=app->practice_menu;
-            if(!m.number_editing()&&(w==VK_PRIOR||w==VK_NEXT)&&m.row(m.selected)==soew::PracticeMenu::Row::Power&&m.allowed){m.allowed=false;const int delta=w==VK_PRIOR?1:-1;const auto level=soew::PickupCore::levels.at(unsigned(m.spec.power)>>2);int power=m.spec.power;while(power+delta>=1&&power+delta<=80){power+=delta;if(soew::PickupCore::levels.at(unsigned(power)>>2)!=level)break;}m.spec.power=power;save_practice(*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+            auto &panel=app->practice_panel;
+            const bool plain_digit=!(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000);
+            const int digit=!plain_digit?-1:w>=VK_NUMPAD0&&w<=VK_NUMPAD9?int(w-VK_NUMPAD0):
+                !(GetKeyState(VK_SHIFT)&0x8000)&&w>='0'&&w<='9'?int(w-'0'):-1;
+            if(digit>=0&&panel.focused(soew::PracticePanel::Field::Seed)&&!m.number_editing())m.begin_seed_edit();
+            if(!m.number_editing()&&(w==VK_PRIOR||w==VK_NEXT)&&panel.focused(soew::PracticePanel::Field::Power)&&m.allowed){m.allowed=false;const int delta=w==VK_PRIOR?1:-1;const auto level=soew::PickupCore::levels.at(unsigned(m.spec.power)>>2);int power=m.spec.power;while(power+delta>=1&&power+delta<=80){power+=delta;if(soew::PickupCore::levels.at(unsigned(power)>>2)!=level)break;}m.spec.power=power;save_practice(*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
             if(m.number_editing()){
                 if((GetKeyState(VK_CONTROL)&0x8000)&&w=='A')m.number_select_all();
                 else if((GetKeyState(VK_CONTROL)&0x8000)&&w=='V'){bool valid=false;if(OpenClipboard(hwnd)){const auto data=GetClipboardData(CF_UNICODETEXT);if(data){const auto count=GlobalSize(data)/sizeof(wchar_t);const auto text=static_cast<const wchar_t*>(GlobalLock(data));if(text){for(std::size_t i=0;i<count&&i<=256;++i){if(text[i]==0){valid=m.number_paste(std::wstring_view(text,i));break;}}GlobalUnlock(data);}}CloseClipboard();}if(!valid)m.warning="Invalid pasted number";else m.warning.clear();}
-                else if(!(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_SHIFT)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000)&&w>='0'&&w<='9')m.number_digit(unsigned(w-'0'));else if(!(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000)&&w>=VK_NUMPAD0&&w<=VK_NUMPAD9)m.number_digit(unsigned(w-VK_NUMPAD0));
+                else if(digit>=0)m.number_digit(unsigned(digit));
                 else if(w==VK_OEM_MINUS||w==VK_SUBTRACT)m.number_minus();else if(w==VK_BACK)m.number_backspace();else if(w==VK_DELETE)m.number_delete();else if(w==VK_LEFT)m.number_editor.move_left();else if(w==VK_RIGHT)m.number_editor.move_right();else if(w==VK_HOME)m.number_editor.home();else if(w==VK_END)m.number_editor.end();else if(w==VK_RETURN){if(m.number_enter())save_practice(*app);}else if(w==VK_ESCAPE)m.number_cancel();
             }
-            else{unsigned in=0;if(w==VK_UP)in=Menu::up;else if(w==VK_DOWN)in=Menu::down;else if(w==VK_LEFT)in=Menu::left;else if(w==VK_RIGHT)in=Menu::right;else if(w==VK_RETURN||w=='Z')in=Menu::confirm;else if(w==VK_ESCAPE||w=='X')in=Menu::cancel;const auto action=in?m.update(in):soew::PracticeMenu::Action::None;
-                if(action==soew::PracticeMenu::Action::Start)begin_practice(*app,m.spec);
-                else if(action==soew::PracticeMenu::Action::Back){save_practice(*app);app->practice_visible=false;app->menu.allowed=false;}
-                else if(action==soew::PracticeMenu::Action::NewSeed){m.spec.seed=std::random_device{}();save_practice(*app);}
-                else save_practice(*app);
+            else{
+                using M=soew::PracticeMenu;
+                unsigned in=0;
+                if(w==VK_UP||w==VK_NUMPAD8)in=M::up;else if(w==VK_DOWN||w==VK_NUMPAD2)in=M::down;
+                else if(w==VK_LEFT||w==VK_NUMPAD4)in=M::left;else if(w==VK_RIGHT||w==VK_NUMPAD6)in=M::right;
+                else if(w==VK_RETURN||w=='Z')in=M::confirm;else if(w==VK_ESCAPE||w=='X')in=M::cancel;
+                if(in)update_practice_panel(*app,in);
             }caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        }
+        if(live_assist_controls(*app)){
+            auto &assist=app->practice_assist;
+            auto &advanced=app->practice_tools.options;
+            using O=soew::PracticeAdvanced;
+            if(!repeat&&(GetKeyState(VK_SHIFT)&0x8000)){
+                if(w=='D'||w=='A'||w=='S'){
+                    advanced.toggle(w=='D'?O::DisableBomb:w=='A'?O::DisableFocus:O::DisableShot);
+                    save_settings(*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+                }
+                if(w=='F'&&app->practice_session&&advanced.enabled(O::FastRetry)){
+                    if(!app->fast_retry_left)app->fast_retry_left=O::retry_frames;
+                    return 0;
+                }
+            }
+            const int row=w>=VK_F1&&w<=VK_F7?int(w-VK_F1):w=='U'?7:w==VK_TAB?soew::PracticeAssist::tool_rows:-1;
+            if(w==VK_BACK||row>=0){
+                if(!repeat){if(w==VK_BACK)assist.open=!assist.open;else assist.toggle_row(row);InvalidateRect(hwnd,nullptr,FALSE);}
+                return 0;
+            }
+        }
+        if(w==VK_TAB&&app->replay_playback&&app->stage_scene&&!app->ending_player){
+            if(!repeat){app->menu.show_more_info=!app->menu.show_more_info;InvalidateRect(hwnd,nullptr,FALSE);}
+            return 0;
         }
         if(app->stage_scene&&app->practice_session){
             if(!repeat&&w=='R'){begin_practice(*app,app->practice_session->recipe);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
             if(!repeat&&w=='Q'&&(app->practice_escape||app->practice_result)){
-                leave_practice(*app,false);caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+                transition_page(*app,[app]{leave_practice(*app,false);});caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
             }
             if(app->practice_escape){
                 if(!repeat&&app->practice_menu.allowed){
                     if(w==VK_UP||w==VK_NUMPAD8)app->pause_choice=Menu::ring(app->pause_choice,-1,4);
                     else if(w==VK_DOWN||w==VK_NUMPAD2)app->pause_choice=Menu::ring(app->pause_choice,1,4);
                     const int action=(w==VK_ESCAPE||w=='P'||w=='X')?0:(w==VK_RETURN||w=='Z')?app->pause_choice:-1;
-                    if(action==0){app->practice_escape=false;app->stage_scene->paused=false;app->stage_entry_release=true;app->stage_clock.reset(GetTickCount64());app->z_input.clear();}
+                    if(action==0){app->practice_escape=false;app->stage_scene->paused=false;app->stage_entry_release=true;app->stage_clock.reset(host_ms());app->z_input.clear();}
                     if(action==1)begin_practice(*app,app->practice_session->recipe);
                     if(action==2)begin_replay_save(*app,soew::ReplaySaveOrigin::Pause);
-                    if(action==3)leave_practice(*app,false);
+                    if(action==3)transition_page(*app,[app]{leave_practice(*app,false);});
                 }
                 caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
             }
@@ -2040,14 +2992,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     else if(w==VK_RETURN||w=='Z'){
                         if(app->practice_choice==0)begin_practice(*app,app->practice_session->recipe);
                         else if(app->practice_choice==1)begin_replay_save(*app,soew::ReplaySaveOrigin::PracticeResult);
-                        else leave_practice(*app,app->practice_choice==3);
+                        else transition_page(*app,[app]{leave_practice(*app,app->practice_choice==3);});
                     }
                 }InvalidateRect(hwnd,nullptr,FALSE);return 0;
             }
             if(w==VK_ESCAPE&&!repeat){app->practice_escape=true;app->pause_choice=0;app->practice_choice=0;app->practice_menu.allowed=false;app->stage_scene->paused=true;app->z_input.clear();app->audio.pause(true);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
         }
         if(app->ending_player){
-            if(app->replay_playback&&!repeat&&(w==VK_ESCAPE||w=='Q')){exit_replay_playback(*app,app->tr(L"リプレイを停止しました",L"Replay stopped",L"已停止录像回放",L"已停止錄影重播"));caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+            if(app->replay_playback&&!repeat&&(w==VK_ESCAPE||w=='Q')){transition_page(*app,[app]{exit_replay_playback(*app,app->tr(L"リプレイを停止しました",L"Replay stopped",L"已停止录像回放",L"已停止錄影重播"));});InvalidateRect(hwnd,nullptr,FALSE);return 0;}
             return 0;
         }
         if(app->stage_scene){
@@ -2063,16 +3015,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 }
                 if(action==0){
                     app->run_pause_menu=false;app->stage_scene->paused=false;
-                    app->stage_entry_release=true;app->z_input.clear();app->stage_clock.reset(GetTickCount64());
+                    app->stage_entry_release=true;app->z_input.clear();app->stage_clock.reset(host_ms());
                 }else if(action==1&&!app->replay_playback){
                     try{launch_stage(*app,app->run_entry_stage,app->run_entry_stage4_trial);}
                     catch(const std::exception &error){return_to_title(*app);std::cerr<<"Restart failed: "<<error.what()<<'\n';app->notice=app->tr(L"やり直せませんでした",L"Could not restart",L"无法重新开始",L"無法重新開始");}
                 }else if(action==2&&app->recorder&&app->recorder->can_save()){
                     begin_replay_save(*app,soew::ReplaySaveOrigin::Pause);
-                }else if(action==3){
+                }else if(action==3)transition_page(*app,[app]{
                     if(app->replay_playback)exit_replay_playback(*app,app->tr(L"リプレイを停止しました",L"Replay stopped",L"已停止录像回放",L"已停止錄影重播"));
                     else {return_to_title(*app);app->notice=app->tr(L"保存せずに終了しました",L"Run ended without saving",L"已退出，未保存录像",L"已離開，未儲存錄影");}
-                }
+                });
                 app->recording_timing.boundary();
                 if(app->stage_scene&&app->gameplay_audio_enabled)sync_gameplay_bgm(*app,app->smoke||(app->focused&&GetForegroundWindow()==hwnd&&!app->minimized&&!app->resizing));
             }else if(!repeat&&w==VK_ESCAPE&&(app->stage_scene->continue_prompt()||(!app->replay_playback&&app->stage_scene->life.game_over&&!app->stage_scene->paused))){
@@ -2083,16 +3035,22 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     if(step.status==soew::ReplayStepStatus::Finished)handle_live_death_result(*app);
                 }
             }else if(!repeat&&w==VK_ESCAPE){
-                app->run_pause_menu=true;app->pause_choice=0;app->stage_scene->paused=true;app->z_input.clear();app->stage_clock.reset(GetTickCount64());
+                app->run_pause_menu=true;app->pause_choice=0;app->stage_scene->paused=true;app->z_input.clear();app->stage_clock.reset(host_ms());
                 if(app->audio.active()&&!app->audio.pause(true))audio_error(*app);
             }else if(!repeat&&w=='P'){
-                app->stage_scene->paused=!app->stage_scene->paused;app->z_input.clear();app->stage_clock.reset(GetTickCount64());
+                app->stage_scene->paused=!app->stage_scene->paused;app->z_input.clear();app->stage_clock.reset(host_ms());
                 if(!app->stage_scene->paused)app->stage_entry_release=true;
                 if(app->gameplay_audio_enabled)sync_gameplay_bgm(*app,app->smoke||(app->focused&&GetForegroundWindow()==hwnd&&!app->minimized&&!app->resizing));
-            }else if(w=='Z'&&!repeat&&app->focused&&!app->stage_scene->paused&&!app->stage_entry_release)app->z_input.event(true,shot_mode(*app));
+            }else if(w=='Z'&&!repeat&&app->focused&&!app->stage_scene->paused&&!app->stage_entry_release){
+                app->stage_scene->sound.shot_cadence.reset();
+                app->z_input.event(true,shot_mode(*app));
+            }
             caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
         }
-        if(w==VK_F8&&!repeat&&!app->opening.active&&!app->scores_visible&&!app->menu.options&&!app->menu.music_room&&!app->menu.shot_screen){
+        if(w==VK_F8&&!repeat&&!app->opening.active&&!app->scores_visible&&!app->about_visible&&!app->menu.options&&!app->menu.music_room&&!app->menu.shot_screen){
+#ifdef __EMSCRIPTEN__
+            browser_pick_replay();
+#else
             wchar_t path[32768]{};
             const auto folder=app->replay_dir.wstring();
             OPENFILENAMEW picker{};picker.lStructSize=sizeof(picker);picker.hwndOwner=hwnd;
@@ -2104,26 +3062,49 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 catch(const std::exception &error){std::cerr<<"Cannot play replay: "<<error.what()<<'\n';app->notice=app->tr(L"リプレイを再生できませんでした",L"Cannot play replay",L"无法回放录像",L"無法重播錄影");}
                 caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);
             }
+#endif
             return 0;
         }
-        if(w==VK_F5&&!repeat&&!app->opening.active&&!app->menu.options){app->menu.music=app->menu.music==2?1:2;save_settings(*app);start_preview(*app,app->loaded_track);caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+        if(app->menu.music_room&&(w==VK_PRIOR||w==VK_NEXT)){
+            scroll_music_comment(hwnd,*app,w==VK_PRIOR?-music_comment_window:music_comment_window);
+            return 0;
+        }
+        if(w==VK_F5&&!repeat&&!app->opening.active&&!app->menu.options){
+            app->menu.cycle_preview_music();
+            save_settings(*app);start_preview(*app,app->loaded_track);caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        }
         if(w==VK_F4&&!repeat&&!app->opening.active){
             if(app->menu.music_room){
                 const int track=soew::preview_f4_target(app->menu.music_selected,app->playing_track,app->audio.active());
-                if(track<0){if(!app->audio.stop())audio_error(*app);app->fm_enabled=false;app->playing_track=-1;app->audio_status={L"試聴を停止しました",L"Preview stopped"};}
-                else{app->fm_enabled=true;app->menu.music_comment=track;start_preview(*app,track);}
-            }else if(app->audio.active()){if(!app->audio.stop())audio_error(*app);app->fm_enabled=false;app->playing_track=-1;app->audio_status={L"試聴を停止しました",L"Preview stopped"};}
-            else{app->fm_enabled=true;app->audio_status={L"音楽室で曲を選ぶと試聴できます",L"Select a track in the music room to preview"};}
+                if(track<0){if(!app->audio.stop())audio_error(*app);app->fm_enabled=false;app->playing_track=-1;app->audio_status=preview_stopped;}
+                else{app->fm_enabled=true;app->menu.music_comment=track;app->music_comment_scroll=0;start_preview(*app,track);}
+            }else if(app->audio.active()){if(!app->audio.stop())audio_error(*app);app->fm_enabled=false;app->playing_track=-1;app->audio_status=preview_stopped;}
+            else{app->fm_enabled=true;app->audio_status={L"音楽室で曲を選ぶと試聴できます",L"Select a track in the music room to preview",L"在音乐室选择曲目即可试听",L"在音樂室選擇曲目即可試聽"};}
             caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
         }
-        if(w==VK_F3 && !repeat){if(!app->audio.stop())audio_error(*app);else app->audio_status={L"",L""};app->scores_visible=false;app->menu.music_room=false;app->menu.options=false;app->menu.shot_screen=false;app->menu.extra_mode=false;app->menu.shot_confirmed=false;app->menu.selected=0;app->menu.allowed=false;app->menu_visible=true;app->opening.restart();app->title_audio_started=false;app->title_effect_phase=0;app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());InvalidateRect(hwnd,nullptr,FALSE);return 0;}
-        if(app->opening.active){if(w==VK_RETURN||w=='Z'||w==VK_SPACE||w==VK_ESCAPE){app->opening.skip();if(!app->title_audio_started){app->title_audio_started=true;start_preview(*app,0);}app->menu.allowed=false;InvalidateRect(hwnd,nullptr,FALSE);}return 0;}
+        if(w==VK_F3 && !repeat){if(!app->audio.stop())audio_error(*app);else app->audio_status={L"",L""};app->scores_visible=false;app->about_visible=false;app->menu.music_room=false;app->menu.options=false;app->menu.shot_screen=false;app->menu.extra_mode=false;app->menu.shot_confirmed=false;app->menu.selected=0;app->menu.allowed=false;app->menu_visible=true;app->opening.restart();app->title_audio_started=false;app->title_effect_phase=0;start_zunsoft(*app);app->clock.reset(host_ms());app->score_clock.reset(host_ms());InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+        if(app->opening.active){if(!repeat&&(w==VK_RETURN||w=='Z'||w==VK_SPACE||w==VK_ESCAPE)){
+            if(app->zunsoft.active()){app->zunsoft.skip();if(!app->audio.stop())audio_error(*app);app->clock.reset(host_ms());}
+            else{app->opening.skip();if(!app->title_audio_started){app->title_audio_started=true;if(app->menu.music!=0)start_preview(*app,0);}app->menu.allowed=false;}
+            InvalidateRect(hwnd,nullptr,FALSE);
+        }return 0;}
         if(app->scores_visible){
             if(app->native_board_visible&&!repeat&&(w==VK_LEFT||w==VK_RIGHT)){
                 app->score_rank=Menu::ring(app->score_rank,w==VK_LEFT?-1:1,5);
                 app->score_animation.reset();InvalidateRect(hwnd,nullptr,FALSE);return 0;
             }
-            if(app->menu.allowed&&!repeat){app->scores_visible=false;app->menu.selected=2;app->menu.allowed=false;app->notice.clear();InvalidateRect(hwnd,nullptr,FALSE);caption(hwnd,*app);}return 0;
+            if(app->menu.allowed&&!repeat){
+                transition_page(*app,[app]{app->scores_visible=false;app->menu.selected=2;app->notice.clear();});
+                InvalidateRect(hwnd,nullptr,FALSE);caption(hwnd,*app);
+            }
+            return 0;
+        }
+        if(app->about_visible){
+            if(!repeat&&app->menu.allowed&&(w==VK_ESCAPE||w=='X'||w==VK_RETURN||w=='Z')){
+                transition_page(*app,[app]{app->about_visible=false;});
+                InvalidateRect(hwnd,nullptr,FALSE);
+            }
+            return 0;
         }
         if(w == VK_F1 && !repeat) {app->menu_visible=!app->menu_visible;if(!app->menu_visible){if(!app->audio.stop())audio_error(*app);app->menu.music_room=false;app->audio_status={L"",L""};}}
         else if(w == VK_F2 && !repeat) app->crt = !app->crt;
@@ -2133,16 +3114,31 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             if(w==VK_UP || w==VK_NUMPAD8) input=Menu::up;
             if(w==VK_DOWN || w==VK_NUMPAD2) input=Menu::down;
             if(w=='Z' || w==VK_RETURN || w==VK_SPACE) input=Menu::confirm;
-            if(w==VK_ESCAPE||(w=='X'&&app->menu.options)) input=Menu::cancel;
+            if(w==VK_ESCAPE||(w=='X'&&(app->menu.options||app->menu.music_room||app->menu.shot_screen))) input=Menu::cancel;
             if(w==VK_LEFT || w==VK_NUMPAD4) input=Menu::left;
             if(w==VK_RIGHT || w==VK_NUMPAD6) input=Menu::right;
             if(w==VK_TAB&&app->menu.options) input=Menu::tab;
             if(input) {
-                const bool was_shots=app->menu.shot_screen;
+                const bool was_shots=app->menu.shot_screen,was_extra=app->menu.extra_mode;
                 const bool was_music=app->menu.music_room,was_options=app->menu.options,was_allowed=app->menu.allowed;
                 const auto previous_settings=soew::Settings::from(app->menu);
                 const bool reset_options=was_options&&was_allowed&&(input&Menu::confirm)&&app->menu.option()==Menu::Option::Reset;
                 const int action=app->menu.update(input);
+                const bool shots=app->menu.shot_screen,music=app->menu.music_room,extra=app->menu.extra_mode;
+                const auto page_notice=[app]{
+                    app->notice=app->menu.music_room?app->tr(L"音楽室：決定で再生。戻っても再生は続きます",L"Music room: confirm plays selected track; exit keeps playing",L"音乐室：确认播放曲目，返回后继续播放",L"音樂室：確認播放曲目，返回後繼續播放"):
+                        app->menu.practice_shot_select()?soew::text::confirm_back(app->menu.language):
+                        app->menu.shot_screen?shot_select_notice(*app):L"";
+                };
+                if(shots!=was_shots||music!=was_music){
+                    if(shots&&app->menu.music!=0&&app->audio.active()&&!app->effect_bank.empty()&&!app->audio.effect(13,true))audio_error(*app);
+                    app->menu.shot_screen=was_shots;app->menu.music_room=was_music;app->menu.extra_mode=was_extra;
+                    transition_page(*app,[app,shots,music,extra,page_notice]{
+                        app->menu.shot_screen=shots;app->menu.music_room=music;
+                        app->menu.extra_mode=extra;if(music)app->music_comment_scroll=0;
+                        page_notice();
+                    },shots);
+                }
                 bool fullscreen_failed=false;
                 if(was_options&&app->menu.fullscreen!=previous_settings.fullscreen){
                     const auto desired=app->menu.fullscreen;
@@ -2153,21 +3149,22 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if(was_options&&soew::Settings::from(app->menu)!=previous_settings)save_settings(*app);
                 if(fullscreen_failed)app->settings_warning="Could not switch fullscreen mode";
                 if(was_shots&&was_allowed&&(input&Menu::confirm)&&app->menu.shot_confirmed){
-                    try{launch_stage(*app,app->menu.rules().stage);}catch(const std::exception &error){app->stage_scene.reset();app->menu.shot_confirmed=false;std::cerr<<"Stage load failed: "<<error.what()<<'\n';app->notice=app->tr(L"ステージを読み込めませんでした",L"Could not load stage",L"无法载入关卡",L"無法載入關卡");}
+                    if(app->practice_panel.open_from_shot(app->practice_menu,app->menu))app->practice_visible=true;
+                    else transition_page(*app,[app]{launch_selected_stage(*app);});
                 }
-                if(was_music&&app->menu.music_room&&was_allowed&&(input&Menu::confirm))start_preview(*app,app->menu.music_selected);
+                if(was_music&&music&&was_allowed&&(input&Menu::confirm)){app->music_comment_scroll=0;start_preview(*app,app->menu.music_selected);}
                 if(was_options&&was_allowed&&(previous_settings.music!=app->menu.music||reset_options))start_preview(*app,app->loaded_track);
-                if(action==6){app->practice_visible=true;app->practice_menu.allowed=false;app->notice=app->tr(L"練習：１～５面とエキストラ",L"Practice: Stages 1-5 and Extra",L"练习：第 1 至 5 关和额外关卡",L"練習：第 1 至 5 關與額外關卡");}
-                if(action==7){open_replay_browser(*app);}
+                else if(was_options&&previous_settings.audio_levels!=app->menu.audio_levels)update_audio_levels(*app);
+                if(action==Menu::practice_entry)transition_page(*app,[app,page_notice]{app->menu.begin_practice_shot_select(app->practice_menu.spec.shot);page_notice();});
+                if(action==7)transition_page(*app,[app]{open_replay_browser(*app);});
+                if(action==Menu::about_entry)transition_page(*app,[app]{app->about_visible=true;app->notice.clear();});
                 if(action==5) { DestroyWindow(hwnd); return 0; }
-                if(action==2){
+                if(action==2)transition_page(*app,[app]{
                     app->scores_visible=true;app->native_board_visible=true;app->score_rank=app->menu.rank;
-                    app->score_animation.reset();app->score_clock.reset(GetTickCount64());
+                    app->score_animation.reset();app->score_clock.reset(host_ms());
                     app->notice=app->tr(L"移植版のローカルハイスコア",L"Local high scores",L"本地最高分",L"本機最高分");
-                }
-                else if(action>=0&&action!=6) app->notice=app->tr(L"この操作にはまだ対応していません",L"Selected action is not implemented yet",L"此操作暂不支持",L"此操作尚未支援");
-                else if(!app->stage_scene)app->notice=app->menu.music_room?app->tr(L"音楽室：決定で再生。戻っても再生は続きます",L"Music room: confirm plays selected track; exit keeps playing"):
-                    app->menu.shot_screen?app->tr(L"左右：ショット選択　Z / Enter：開始　Esc：戻る",L"Left/Right: choose shot   Z/Enter: start   Esc: back",L"左右：选择机体  Z / Enter：开始  Esc：返回",L"左右：選擇機體  Z / Enter：開始  Esc：返回"):L"";
+                });
+                if(action<0&&!app->stage_scene&&!app->practice_visible&&!app->page_transition.active())page_notice();
             }
         } else if(w==VK_ESCAPE) {DestroyWindow(hwnd);return 0;}
         caption(hwnd, *app); InvalidateRect(hwnd, nullptr, FALSE); return 0;
@@ -2177,18 +3174,76 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         break;
     case WM_SIZE: ++app->sizes;if(app->minimized!=(w==SIZE_MINIMIZED)){
         app->recording_timing.boundary();
-        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());}
-    }app->minimized=(w==SIZE_MINIMIZED);if(app->minimized)app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());InvalidateRect(hwnd, nullptr, FALSE);return 0;
+        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(host_ms());}
+    }app->minimized=(w==SIZE_MINIMIZED);if(app->minimized)app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);app->clock.reset(host_ms());app->score_clock.reset(host_ms());InvalidateRect(hwnd, nullptr, FALSE);return 0;
     case WM_ACTIVATE:
-        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());app->title_demo->reconcile_keys=true;}
+        if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(host_ms());app->title_demo->reconcile_keys=true;}
         break;
     case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
         if(app->title_demo){
-            title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());
+            title_demo_activity(*app);app->title_demo->clock.reset(host_ms());
             app->title_demo->menu_loop=message==WM_ENTERMENULOOP;app->title_demo->reconcile_keys=true;
         }
         break;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN: case WM_MOUSEWHEEL:
+    case WM_MOUSEMOVE:
+        if(practice_pointer_captured(*app)){
+            if(const auto point=practice_mouse(hwnd,*app,message_point(l),true)){
+                if(app->practice_panel.slider_drag)app->practice_panel.move_slider(app->practice_menu,*point);
+                else if(app->practice_tools.slider_drag)app->practice_tools.move_slider(*point);
+                else app->practice_drag.move(*point);
+            }
+            InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if(practice_pointer_captured(*app)){
+            if(app->practice_panel.slider_drag)
+                if(const auto point=practice_mouse(hwnd,*app,message_point(l),true))app->practice_panel.move_slider(app->practice_menu,*point);
+            if(app->practice_tools.slider_drag)
+                if(const auto point=practice_mouse(hwnd,*app,message_point(l),true))app->practice_tools.move_slider(*point);
+            end_practice_drag(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        }
+        break;
+    case WM_CANCELMODE:
+        if(practice_pointer_captured(*app))end_practice_drag(hwnd,*app);
+        break;
+    case WM_CAPTURECHANGED:
+        clear_practice_capture(*app);
+        break;
+    case WM_LBUTTONDOWN:
+        if(const auto point=practice_mouse(hwnd,*app,message_point(l))){
+            auto &tools=app->practice_tools;
+            if(tools.open){
+                if(tools.in_header(*point))start_practice_drag(hwnd,*app,tools.window,tools.base,*point);
+                else if(const int row=tools.row_at(*point);row>=0){
+                    if(tools.begin_slider(row,*point))SetCapture(hwnd);
+                    else activate_practice_tool_row(hwnd,*app,row);
+                }
+                InvalidateRect(hwnd,nullptr,FALSE);return 0;
+            }
+            if(app->practice_visible&&practice_tools_available(*app)){
+                auto &panel=app->practice_panel;
+                if(panel.in_header(*point))start_practice_drag(hwnd,*app,panel.window,panel.base(),*point,panel.shadow);
+                else if(panel.begin_slider(app->practice_menu,*point))SetCapture(hwnd);
+                else if(const auto input=panel.point(app->practice_menu,*point)){
+                    app->practice_menu.update(0);
+                    update_practice_panel(*app,input);caption(hwnd,*app);
+                }
+                InvalidateRect(hwnd,nullptr,FALSE);return 0;
+            }
+            auto &assist=app->practice_assist;
+            if(assist.open&&live_assist_controls(*app)){
+                if(assist.in_header(*point)){start_practice_drag(hwnd,*app,assist.window,assist.base,*point);return 0;}
+                if(const int row=assist.row_at(*point);row>=0){assist.toggle_row(row);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+            }
+        }
+        [[fallthrough]];
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        title_demo_activity(*app);
+        break;
+    case WM_MOUSEWHEEL:
+        if(app->menu.music_room){scroll_music_comment(hwnd,*app,static_cast<short>(HIWORD(w))>0?-3:3);return 0;}
+        if(app->practice_tools.open)return 0;
         title_demo_activity(*app);
         break;
     case WM_DPICHANGED: {
@@ -2203,18 +3258,26 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(!dc){app->failed=true;std::cerr<<"BeginPaint failed\n";PostMessageW(hwnd,WM_CLOSE,0,0);return 0;}
         try {
         RECT client{}; GetClientRect(hwnd, &client);
+        if(app->display_frames_active){
+            if(!app->paced_paint_due){
+                app->presenter.repaint(dc,client.right,client.bottom);
+                EndPaint(hwnd,&ps);return 0;
+            }
+            app->paced_paint_due=false;
+        }
         const auto lang=app->menu.language;
         const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
         const auto draw=[&](std::wstring_view text,int x,int y,std::uint32_t color,int max_width=640){display_text(app->composed,text,x,y,color,lang,max_width);};
         namespace words=soew::text;
+        const auto gameplay_frame=[&]{app->composed.w=640;app->composed.h=400;app->composed.pixels.resize(640*400);};
         {
         const HostPerf::Span composition(app->host_perf.get(),HostPerf::Metric::Composition);
         // Keep the last committed practice image (including its pause/results overlay) across resize or expose.
         if(!app->practice_retry||!app->last_paint_practice){
         // Do not clear the visible DC: composition can take several milliseconds.
         if(const auto *demo=app->title_demo?app->title_demo->controller.scene():nullptr){
-            app->composed=Frame{640,400,std::vector<std::uint32_t>(640*400)};
-            demo->render(app->composed.pixels);
+            gameplay_frame();
+            demo->render(app->composed.pixels,true,app->menu.smooth_background,app->title_demo->scroll_phase,&app->title_demo->motion_before);
             soew::mask_gameplay_tram(app->composed.pixels);
             soew::HudState hud;
             hud.score=demo->score_core.score;hud.high_score=hud.score;hud.lives=demo->life.lives;hud.bombs=demo->life.bombs;
@@ -2233,16 +3296,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 draw(tr(L"読み取り専用・キーを押すと戻ります",L"Read only. Press a key to return.",L"只读。按任意键返回。",L"唯讀。按任意鍵返回。"),160,336,0xffffff);
             }
         }else{
+        if(!app->stage_scene){
         app->composed=app->frames[app->menu_visible ? (app->menu.shot_screen?2:0) : app->scene];
         if(app->menu_visible) {
-            if(app->menu.shot_screen)compose_shots(app->composed,app->portraits,app->font,app->menu,app->selected_color,app->unselected_color);
+            if(app->menu.shot_screen){
+                compose_shots(app->composed,app->portraits,app->menu,app->selected_color,app->unselected_color);
+            }
             else if(app->menu.options)compose_options(app->composed,app->font,app->menu,app->settings_warning);
             else compose_frontend(app->composed,app->font,app->menu);
         }
-        if(app->menu.music_room)app->composed=music_frame(app->music_background,app->menu,app->current_music_comments(),app->music_palette,app->chinese_text?&*app->chinese_text:nullptr,app->audio.active(),app->midi_mode);
+        if(app->menu.music_room)compose_music_room(*app);
         if(app->scores_visible){
             if(app->native_board_visible){
-                app->composed=Frame{640,400,std::vector<std::uint32_t>(640*400)};
+                app->composed=app->hiscore_background;
                 static const std::vector<soew::NativeScoreEntry> empty;
                 const auto &entries=app->native_scores?app->native_scores->entries(unsigned(app->score_rank)):empty;
                 compose_native_board(app->composed,app->font,entries,unsigned(app->score_rank),lang,true,false,nullptr,app->score_signature);
@@ -2251,20 +3317,47 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if(app->native_scores)draw(app->extra_candidate?tr(L"左右：難易度切替　Tab：移植版記録",L"Left/Right: rank   Tab: native scores",L"左右：切换难度  Tab：移植版记录",L"左右：切換難度  Tab：移植版紀錄"):tr(L"Tab：移植版記録",L"Tab: native scores",L"Tab：移植版记录",L"Tab：移植版紀錄"),80,352,0xffff00);
             }
         }
-        if(app->opening.active)app->composed=opening_frame(*app);
-        if(app->stage_scene){
-            app->composed=Frame{640,400,std::vector<std::uint32_t>(640*400)};
+        if(app->about_visible){
+            app->composed=Frame{640,400,std::vector<std::uint32_t>(640*400,0x160f20)};
+            const auto &illustration=app->portraits[1]; // The original TS2.PI Reimu artwork.
+            for(int y=0;y<illustration.h*2;++y)for(int x=0;x<illustration.w*2;++x)
+                app->composed.pixels[(y+56)*640+x+256]=illustration.pixels[(y/2)*illustration.w+x/2];
+            for(int y=56;y<344;++y)for(int x=256;x<328;++x){
+                auto &pixel=app->composed.pixels[y*640+x];
+                const unsigned alpha=100*unsigned(x-256)/72;
+                pixel=opening_tone(pixel,100-alpha,false)+opening_tone(0x160f20,alpha,false);
+            }
+            draw_label(app->composed.pixels,app->font,"ABOUT",32,40,0xffff00);
+            draw(tr(L"東方Projectの非公式二次創作です。",L"An unofficial Touhou fan project.",L"这是东方 Project 的非官方二次创作。",L"這是東方 Project 的非官方二次創作。"),32,72,0xffffff);
+            draw(tr(L"原作：ZUN",L"Original game by ZUN",L"原作：ZUN",L"原作：ZUN"),32,96,0xffffff);
+            draw(tr(L"© ZUN / 上海アリス幻樂団",L"© ZUN / Team Shanghai Alice",L"© ZUN / 上海爱丽丝幻乐团",L"© ZUN / 上海愛麗絲幻樂團"),32,114,0xdfc9e9);
+            draw(tr(L"原作は正規に入手したものを",L"Please use a legally obtained",L"请使用合法取得的原作。",L"請使用合法取得的原作。"),32,140,0xdfc9e9);
+            draw(tr(L"ご使用ください。原作素材の",L"copy. Do not redistribute game",L"未经授权，请勿转载",L"未經授權，請勿轉載"),32,158,0xdfc9e9);
+            draw(tr(L"無断転載・再配布はご遠慮ください。",L"assets without permission.",L"或再分发原作资源。",L"或再散布原作資源。"),32,176,0xdfc9e9);
+            draw(L"Hydrangea-Z",32,204,0xffffff);
+            draw(tr(L"ReC98の解析に基づく移植",L"Port based on ReC98 research",L"基于 ReC98 的研究实现移植",L"基於 ReC98 的研究實作移植"),32,222,0xdfc9e9);
+            draw(L"IxinorTyan",32,248,0xffffff);
+            draw(tr(L"不具合調査・最適化",L"Debugging and Optimization",L"查错及优化",L"查錯及最佳化"),32,266,0xdfc9e9);
+            draw(tr(L"プレイありがとう！",L"Thank you for playing!",L"感谢游玩！",L"感謝遊玩！"),32,294,0xffffff);
+            draw(tr(L"ここまで見てくれてありがとう。",L"Thanks for stopping by.",L"也谢谢你看到这里。",L"也謝謝你看到這裡。"),32,312,0xdfc9e9);
+            draw(tr(L"Esc：戻る",L"Esc: Back",L"Esc：返回",L"Esc：返回"),32,350,0xdfc9e9);
+        }
+        if(app->zunsoft.active())app->composed=zunsoft_frame(*app->zunsoft_assets,app->zunsoft);
+        else if(app->opening.active)app->composed=opening_frame(*app);
+        }else{
+            gameplay_frame();
             using Phase=soew::StageTransition::Phase;
             const auto phase=app->stage_scene->transition.phase;
             const bool show_stage_intro=app->menu.stage_intro&&app->stage_intro_art&&
                 (app->stage_intro.showing_eye()||phase==Phase::LoadWait||phase==Phase::Ready);
             if(show_stage_intro)soew::StageIntro::paint(app->composed.pixels,app->stage_intro_art->pixels);
             else{
-                app->stage_scene->render(app->composed.pixels,!app->practice_result);
+                app->stage_scene->render(app->composed.pixels,!app->practice_result,app->menu.smooth_background,app->scroll_phase,
+                    &app->motion_before,app->motion_stride);
                 if(!app->stage_intro.revealing()&&app->menu.hitboxes!=soew::HitboxMode::Off&&!app->practice_result&&!app->replay_menu.active())app->stage_scene->render_hitboxes(app->composed.pixels);
                 if(app->stage_intro.revealing())compose_curtain(app->composed,app->font,true,app->stage_intro.reveal_frame());
                 else{
-                    compose_dialogue_text(app->composed,*app->stage_scene,lang,app->chinese_text?&*app->chinese_text:nullptr);
+                    compose_dialogue_text(app->composed,*app->stage_scene,lang,app->story_translation(),app->wiki_english_story);
                     compose_transition(app->composed,*app->stage_scene,app->font,lang);
                 }
                 soew::mask_gameplay_tram(app->composed.pixels);
@@ -2272,20 +3365,34 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             soew::HudState hud;hud.score=app->stage_scene->score_core.score;hud.high_score=hud.score;hud.lives=app->stage_scene->life.lives;hud.bombs=app->stage_scene->life.bombs;hud.power=int(app->stage_scene->pickups.power);hud.difficulty=app->stage_scene->rank;
             if(app->scores){const auto stored=app->scores->at(std::min(4,app->stage_scene->rank)).entries[0].score;hud.high_score=std::max(hud.high_score,stored/10);hud.high_continues=stored%10;}
             soew::draw_original_hud(app->composed.pixels,app->font,hud);
-            if(!app->stage_intro.active()&&!show_stage_intro&&(app->menu.show_more_info||app->practice_session))draw_debug_info(app->composed,*app->stage_scene,app->practice_session,app->menu.show_more_info,app->menu.language);
+            const bool show_details=app->replay_playback?app->menu.show_more_info:app->practice_assist.info;
+            if(!app->stage_intro.active()&&!show_stage_intro){
+                draw_debug_info(app->composed,*app->stage_scene,app->practice_session,show_details,
+                    app->replay_playback?soew::gameplay_display_language(lang,app->stage_scene->language):lang);
+                if(show_details&&!app->practice_tools.open)
+                    soew::practice_keys::draw(app->composed.pixels,app->hud_input);
+            }
+            if(!app->replay_playback&&!app->practice_tools.open&&!app->stage_scene->paused&&app->lock_timer_frames){
+                const auto centis=app->lock_timer_frames*100ull*soew::pc98_refresh_den/soew::pc98_refresh_num;
+                const auto text=std::to_wstring(centis/100)+L"."+(centis%100<10?L"0":L"")+std::to_wstring(centis%100)+L" s";
+                dim_practice_overlay(app->composed,{32,16,120,34});
+                display_text(app->composed,text,35,17,0xffffff,lang,83);
+            }
             if(app->run_pause_menu||app->practice_escape){
-                const auto center=[&](std::wstring_view text,int y,std::uint32_t color){draw(text,224-display_text_width(text,lang)/2,y,color);};
-                center(words::pause(lang),188,0xffffff);
+                const auto ml=lang;
+                const auto menu_text=[&](const wchar_t *ja,const wchar_t *en,const wchar_t *hans,const wchar_t *hant){return soew::localized(ml,ja,en,hans,hant);};
+                const auto center=[&](std::wstring_view text,int y,std::uint32_t color){display_text(app->composed,text,224-display_text_width(text,ml)/2,y,color,ml);};
+                center(words::pause(ml),188,0xffffff);
                 const auto stage=std::size_t(app->stage_scene->stage);
                 compose_stage_subtitle(app->composed,lang,stage,false);
                 draw(soew::music_title(scene_music_track(*app->stage_scene),lang),224,368,0xffffff);
                 draw_glyph(app->composed.pixels,app->font,soew::stage_overlay::note_gaiji,208,368,0xffff00);
-                const std::array options={words::resume(lang),words::restart(lang),tr(L"リプレイを保存して終了",L"Save Replay and Exit",L"保存录像并退出",L"儲存錄影並離開"),tr(L"保存せず終了",L"Exit Without Saving",L"不保存并退出",L"不儲存並離開")};
+                const std::array options={words::resume(ml),words::restart(ml),menu_text(L"リプレイを保存して終了",L"Save Replay and Exit",L"保存录像并退出",L"儲存錄影並離開"),menu_text(L"保存せず終了",L"Exit Without Saving",L"不保存并退出",L"不儲存並離開")};
                 for(int row=0;row<4;++row){
                     const auto text=std::wstring_view(options[row]);const int y=224+row*16;
                     const bool disabled=(row==2&&(!app->recorder||!app->recorder->can_save()))||(row==1&&app->replay_playback);
                     center(text,y,disabled?0x777777:app->pause_choice==row?0xffffff:0xff55ff);
-                    if(app->pause_choice==row){const int width=display_text_width(text,lang);std::fill_n(app->composed.pixels.begin()+(y+13)*640+224-width/2,width,disabled?0x777777:0xffffff);}
+                    if(app->pause_choice==row){const int width=display_text_width(text,ml);std::fill_n(app->composed.pixels.begin()+(y+13)*640+224-width/2,width,disabled?0x777777:0xffffff);}
                 }
             }
             if(app->score_review==App::ScoreReview::GameOver)compose_game_over(app->composed,app->font,app->game_over_frame,lang);
@@ -2342,6 +3449,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(app->practice_session&&app->stage_scene&&!app->practice_visible&&app->practice_result){
             for(int y=112;y<302;++y)std::fill_n(app->composed.pixels.begin()+y*640+48,352,0x111111);
             using PracticeResult=soew::PracticeSession::Result;
+            const auto draw=[&](std::wstring_view value,int x,int y,std::uint32_t color,int width){display_text(app->composed,value,x,y,color,lang,width);};
             const auto result=app->practice_session->simulation_error()?tr(L"練習中断：エラー",L"Practice Stopped: Error",L"练习中断：出错",L"練習中斷：發生錯誤"):
                 app->practice_session->result()==PracticeResult::Success?tr(L"練習クリア",L"Practice Clear",L"练习通关",L"練習通關"):tr(L"練習ゲームオーバー",L"Practice Game Over",L"练习失败",L"練習失敗");
             draw(result,80,128,0xffffff,304);
@@ -2352,14 +3460,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 draw(items[i],80,164+i*32,disabled?0x777777:app->practice_choice==i?0xffff00:0xaaaaaa,304);
             }
         }
+        if(app->practice_assist.open&&!app->practice_tools.open&&live_assist_controls(*app))
+            draw_practice_assist(app->composed,app->practice_assist,lang);
+        if(app->practice_tools.open)draw_practice_tools(app->composed,*app);
         if(app->replay_menu.active())compose_replay_menu(*app);
-        if(app->legacy_content&&app->menu_visible&&!app->opening.active&&!app->menu.options&&!app->menu.shot_screen&&!app->menu.music_room&&!app->scores_visible&&!app->stage_scene&&!app->ending_surface&&!app->practice_visible&&!app->replay_menu.active()){
-            const auto warning=words::legacy_content(lang);
-            draw(warning,320-display_text_width(warning,lang)/2,196,0xffb030);
         }
         }
         }
-        }
+        if(const auto dark=app->page_transition.darkness())
+            for(auto &pixel:app->composed.pixels)pixel=opening_tone(pixel,dark,false);
+#ifdef __EMSCRIPTEN__
+        soew_host_aspect(app->crt);
+        GetClientRect(hwnd,&client);
+#endif
         const auto &frame=app->composed;
         const auto view=fit(client.right,client.bottom,app->crt);
         const auto prepared=[&]{
@@ -2367,7 +3480,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             return app->presenter.prepare(dc,client.right,client.bottom,frame.pixels,640,400,view.x,view.y,view.w,view.h);
         }();
         if(prepared){
+            const auto *demo=app->title_demo?app->title_demo->controller.scene():nullptr;
+            const bool active_play=app->stage_scene&&!app->stage_scene->paused&&!app->stage_intro.active()&&
+                !app->ending_player&&!app->replay_menu.active()&&!app->replay_seek&&
+                !app->practice_retry&&app->score_review==App::ScoreReview::None;
+            const bool show_fps=app->focused&&!app->minimized&&!app->resizing&&
+                (active_play||(demo&&!demo->paused))&&view.w>16&&view.h>16;
+            if(show_fps){
+                const auto fps=app->frame_rate.tenths(host_us());
+                app->presenter.corner_label(fps?L"FPS "+std::to_wstring(*fps/10)+L"."+std::to_wstring(*fps%10):L"FPS --",
+                    {view.x,view.y,view.x+view.w-8,view.y+view.h-8});
+            }else app->frame_rate.reset();
             {const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentCommit);app->presenter.commit(dc);}
+            if(show_fps)app->frame_rate.submitted(host_us());
             if(app->host_perf)app->host_perf->submitted();
             app->last_paint_practice=app->practice_session&&!app->practice_visible;app->retry_probe.presented(*app);
         }
@@ -2381,11 +3506,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     }
     case WM_TIMER:
         if(w==3&&app->async_practice_test){
-            const auto now=GetTickCount64();
+            const auto now=host_ms();
             auto fail=[&](const char *reason){std::cerr<<"async_practice_failure="<<reason<<" step="<<app->async_practice_step<<" elapsed_ms="<<now-app->async_practice_started<<'\n';app->failed=true;DestroyWindow(hwnd);};
             if(now-app->async_practice_started>120000){fail("timeout");return 0;}
             if(app->retry_probe.mode>=0){app->retry_probe.step(hwnd,*app);return 0;}
-            auto start=[&](int music){app->menu.music=music;app->practice_visible=true;app->practice_menu.selected=app->practice_menu.row_count()-2;app->practice_menu.allowed=true;app->async_practice_phase_started=now;SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);SendMessageW(hwnd,WM_KEYUP,VK_RETURN,0);};
+            auto start=[&](int music){app->menu.music=music;app->practice_visible=true;app->practice_panel.open(app->practice_menu,soew::PracticePanel::Page::Setup);app->practice_menu.allowed=true;app->async_practice_phase_started=now;SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);SendMessageW(hwnd,WM_KEYUP,VK_RETURN,0);};
             auto log=[&](const char *label){std::cout<<"async_practice="<<label<<" elapsed_ms="<<now-app->async_practice_phase_started<<" total_ms="<<now-app->async_practice_started<<'\n';};
             switch(app->async_practice_step){
             case 0:
@@ -2459,7 +3584,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             return 0;
         }
         if(w==2){
-            const auto now=GetTickCount64();
+            const auto now=host_ms();
             ++app->timer_callbacks;
             if(!app->stage_scene||!app->gameplay_audio_enabled||app->practice_builder||app->practice_load||app->practice_audio_load)drain_gameplay_audio(*app);
             if(app->focused&&GetForegroundWindow()==hwnd&&practice_keys_released())app->practice_menu.update(0);
@@ -2474,6 +3599,39 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if((!app->stage_scene&&!app->audio.pause(!enabled||app->practice_builder.has_value()||app->practice_load.has_value()||app->practice_audio_load.has_value()))||!app->audio.pump()){audio_error(*app);caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);}
             }
             app->retry_probe.audio_pumped(*app);
+            const auto music_steps=app->music_clock.advance(now,enabled&&app->menu.music_room,1,nullptr,
+                PresentationClock::period_ms(1)*soew::pc98_refresh_num,1000*soew::pc98_refresh_den);
+            for(unsigned i=0;i<music_steps;++i)app->music_polygons.tick();
+            if(music_steps)InvalidateRect(hwnd,nullptr,FALSE);
+            if(app->page_transition.active()){
+                const auto steps=app->page_transition_clock.advance(now,enabled,1,nullptr,
+                    PresentationClock::period_ms(1)*soew::pc98_refresh_num,1000*soew::pc98_refresh_den);
+                for(unsigned i=0;i<steps;++i){
+                    auto &entry=app->page_transition;
+                    const auto previous=entry.phase;
+                    entry.tick();
+                    if(previous==PageTransition::Black){
+                        auto commit=std::exchange(app->page_commit,{});
+                        commit();
+                        if(!app->stage_intro.active())entry.start(PageTransition::FadeIn);
+                        caption(hwnd,*app);
+                        break;
+                    }
+                    if(entry.phase==PageTransition::Black||!entry.active())break;
+                }
+                if(steps)InvalidateRect(hwnd,nullptr,FALSE);
+                return 0;
+            }
+            if(app->practice_tools.open){
+                app->stage_clock.advance(now,false);
+                auto &panel=app->practice_tools;
+                if(enabled&&panel.reaction.active()){
+                    const bool arrows=(GetAsyncKeyState(VK_UP)|GetAsyncKeyState(VK_DOWN)|GetAsyncKeyState(VK_LEFT)|GetAsyncKeyState(VK_RIGHT))&0x8000;
+                    panel.reaction_now=host_us();panel.reaction.observe(panel.reaction_now,arrows);
+                    InvalidateRect(hwnd,nullptr,FALSE);
+                }
+                return 0;
+            }
             if(advance_title_demo(hwnd,*app,now))return 0;
             if(replay_menu_active){
                 app->staff_music_poll=0;
@@ -2534,17 +3692,31 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     app->practice_retry_release=false;
                 }
                 const auto pace=app->stage_scene->presentation_slowdown();
+                const auto &advanced=app->practice_tools.options;
+                const unsigned speed_num=app->replay_playback?1:advanced.rate_num();
+                const unsigned speed_den=app->replay_playback?1:advanced.rate_den();
                 const bool timing_active=enabled&&app->recorder&&!app->replay_playback&&!app->stage_scene->paused&&
                     !app->stage_entry_release&&!app->ending_player&&!app->stage_scene->life.game_over&&
                     !app->stage_scene->transition.active()&&!app->stage_scene->dialogue.active()&&
                     !app->stage_scene->continue_prompt()&&soew::replay_tick_context(*app->stage_scene)==soew::NativeReplayContext::Gameplay;
                 HostTimingSample timing;
                 const bool stage_active=enabled&&!app->stage_scene->paused;
-                const auto base_steps=app->stage_clock.advance(now,stage_active,pace,(timing_active||app->host_perf)?&timing:nullptr);
+                unsigned base_steps=0;
+                if(app->display_frames_active&&stage_active){
+                    base_steps=app->locked_clock.advance(pace,speed_num,speed_den);timing=app->locked_timing;
+                }else base_steps=app->stage_clock.advance(now,stage_active,pace,(timing_active||app->host_perf)?&timing:nullptr,speed_num,speed_den);
+                if(app->display_frames_active&&stage_active)
+                    app->scroll_phase=soew::display_subframe(app->scroll_phase,app->locked_clock.subframe(pace,soew::scroll_subpixels,speed_num,speed_den),base_steps);
+                if(app->fast_retry_left&&app->practice_session&&!app->replay_playback){
+                    app->fast_retry_left-=std::min(app->fast_retry_left,base_steps);
+                    if(!app->fast_retry_left)begin_practice(*app,app->practice_session->recipe,true);
+                    return 0;
+                }
                 app->recording_timing.observe(timing_active,timing);
                 if(app->host_perf)app->host_perf->schedule(pace,stage_active,base_steps,timing.lost_ms,timing.active_ms);
                 // Replay never reads from the live stage-entry release gate.
-                const auto steps=base_steps*soew::replay_view_speed(fast_replay);
+                const auto stride=soew::replay_view_speed(fast_replay);
+                const auto steps=base_steps*stride;
                 soew::Keys pressed;
                 bool dialog_group=false;
                 if(!app->replay_playback){
@@ -2552,6 +3724,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     // PC98 key_delay polls BIOS groups5/3/0, not arrows/space.
                     for(int key:{int('Z'),int('X'),int('C'),int('V'),int('B'),int('N'),int('M'),VK_OEM_6,int('O'),int('P'),VK_OEM_3,VK_OEM_4,VK_RETURN,int('A'),int('S'),int('D'),VK_ESCAPE,int('1'),int('2'),int('3'),int('4'),int('5'),int('6'),int('7')})dialog_group|=held(key);
                     pressed.up=held(VK_UP);pressed.down=held(VK_DOWN);pressed.left=held(VK_LEFT);pressed.right=held(VK_RIGHT);
+                    pressed.focus=held(VK_SHIFT);
                     pressed.n8=held(VK_NUMPAD8);pressed.n2=held(VK_NUMPAD2);pressed.n4=held(VK_NUMPAD4);pressed.n6=held(VK_NUMPAD6);pressed.n7=held(VK_NUMPAD7);pressed.n9=held(VK_NUMPAD9);pressed.n1=held(VK_NUMPAD1);pressed.n3=held(VK_NUMPAD3);
                     if(app->stage_entry_release){if(!z_held&&!held(VK_SPACE)&&!held('X')&&!held(VK_RETURN)&&!held('R')&&!held(VK_ESCAPE))app->stage_entry_release=false;else{pressed.z=pressed.space=pressed.x=pressed.enter=false;app->z_input.clear();}}
                     if(!z_held&&app->z_input.blocked)app->z_input.event(false,shot_mode(*app));
@@ -2562,11 +3735,24 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const HostPerf::Span span(steps?app->host_perf.get():nullptr,HostPerf::Metric::Simulation);
                 for(unsigned i=0;i<steps&&app->stage_scene;++i){
                     ++iterations;
+                    if(app->display_frames_active&&app->menu.smooth_background&&i%stride==0){
+                        app->stage_scene->capture_motion(app->motion_before);
+                        app->motion_stride=stride;
+                    }
                     app->stage_scene->set_hitbox_mode(app->menu.hitboxes);
+                    app->stage_scene->sound.shot_cadence.set_autofire(app->menu.autofire);
                     soew::ReplayStep step;
+                    const bool gameplay=soew::replay_tick_context(*app->stage_scene)==soew::NativeReplayContext::Gameplay;
                     if(app->replay_playback){
                         step=app->replay_session->step_playback(*app->stage_scene,*app->replay_playback,app->replay_cursor);
+                        using Context=soew::NativeReplayContext;
+                        if(step.consumed_tick){
+                            const auto context=step.event.context;
+                            app->hud_input=context==Context::Gameplay||(context==Context::Legacy&&gameplay)?step.event.input:0;
+                        }
                     }else{
+                        const auto prior_tick=app->stage_scene->ticks;
+                        const auto prior_misses=app->stage_scene->life.total_misses;
                         pressed.z=!app->stage_entry_release&&app->z_input.tick(shot_mode(*app));
                         auto input=soew::sense(pressed);
                         bool group=dialog_group&&!app->stage_entry_release;
@@ -2579,11 +3765,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             app->mima_dialogue_tap.reset(z_held);
                             fast=app->dialogue_hold.poll(now,!app->stage_entry_release&&z_held&&app->stage_scene->dialogue.active());
                         }
+                        input=advanced.filter(input,gameplay);
+                        input=app->menu.live_input(input);
+                        app->hud_input=gameplay?input:0;
+                        apply_live_assists(*app);
                         if(app->practice_session){
                             const auto event=soew::practice_replay_tick(*app->stage_scene,input,group,fast);
                             const auto samples=app->practice_session->samples();
                             app->practice_session->tick(*app->stage_scene,event.input,event.dialogue_group,event.dialogue_fast_forward);
                             if(app->recorder&&app->practice_session->samples()!=samples&&!app->recorder->record(event))app->recorder.reset();
+                            if(advanced.enabled(soew::PracticeAdvanced::FastRetry)&&app->stage_scene->life.total_misses!=prior_misses){
+                                app->fast_retry_left=soew::PracticeAdvanced::retry_frames;
+                                InvalidateRect(hwnd,nullptr,FALSE);break;
+                            }
                             if(app->practice_session->result()!=soew::PracticeSession::Result::Running){
                                 if(app->practice_session->simulation_error()){
                                     app->recorder.reset();
@@ -2598,6 +3792,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             if(app->recorder&&step.consumed_tick&&(!app->recorder->record(step.event)||(step.stage_advanced&&!app->recorder->next_stage())))app->recorder.reset();
                             finalize_replay(*app);
                         }
+                        if(step.stage_advanced)app->lock_timer_frames=0;
+                        else if(app->stage_scene->ticks!=prior_tick&&gameplay)update_practice_lock_timer(*app);
                     }
                     if(step.status==soew::ReplayStepStatus::Failed){
                         app->stage_scene->invalidate_hitboxes();
@@ -2606,7 +3802,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                         else {app->recorder.reset();app->notice=app->tr(L"プレイを停止しました",L"Run stopped",L"游戏已停止",L"遊戲已停止");app->stage_scene->paused=true;}
                         caption(hwnd,*app);break;
                     }
-                    if(step.stage_advanced){app->stage_entry_release=true;app->z_input.clear();app->dialogue_hold.clear();app->mima_dialogue_tap.reset(held('Z'));}
+                    if(step.stage_advanced){app->hud_input=0;app->stage_entry_release=true;app->z_input.clear();app->dialogue_hold.clear();app->mima_dialogue_tap.reset(held('Z'));}
                     if(intercept_live_game_over(*app,step.status)){caption(hwnd,*app);break;}
                     if(step.status==soew::ReplayStepStatus::Finished){
                         const bool ending=(!app->replay_playback||!app->replay_playback->practice)&&
@@ -2625,13 +3821,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                         InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
                         app->stage_clock.defer_batch(now);break;
                     }
-                    if((app->stage_scene->marisa_enabled||app->stage_scene->stones_enabled)&&app->stage_scene->presentation_slowdown()!=pace){
+                    if(app->stage_scene->presentation_slowdown()!=pace){
                         app->stage_clock.defer_batch(now);break;
                     }
                 }
                 }
                 if(app->host_perf)app->host_perf->simulation_steps(iterations);
-                if(steps){
+                if(steps||app->display_frames_active){
                     InvalidateRect(hwnd,nullptr,FALSE);
                     // The benchmark posts synthetic timer messages. Commit its
                     // first playable frame now instead of letting queued test
@@ -2675,10 +3871,21 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 return 0;
             }
             const auto score_steps=app->score_clock.advance(now,enabled&&app->scores_visible);
-            for(unsigned i=0;i<score_steps;++i)if(app->score_animation.tick()){app->scores_visible=false;app->menu.selected=2;app->menu.allowed=false;app->notice.clear();caption(hwnd,*app);break;}
+            for(unsigned i=0;i<score_steps;++i)if(app->score_animation.tick()){
+                const auto close=[app]{app->scores_visible=false;app->menu.selected=2;app->menu.allowed=false;app->notice.clear();};
+                if(app->score_timed_test){close();caption(hwnd,*app);}
+                else transition_page(*app,close);
+                break;
+            }
             if(score_steps)InvalidateRect(hwnd,nullptr,FALSE);
-            const auto steps=app->clock.advance(now,enabled&&app->opening.active);
+            const auto steps=app->clock.advance(now,enabled&&app->opening.active,1,nullptr,
+                PresentationClock::period_ms(1)*soew::pc98_refresh_num,1000*soew::pc98_refresh_den);
             for(unsigned i=0;i<steps;++i){
+                if(app->zunsoft.active()){
+                    if(app->zunsoft.tick()&&app->audio.active()&&!app->zunsoft_assets->effects.empty()&&!app->audio.effect(15))audio_error(*app);
+                    if(!app->zunsoft.active()&&!app->audio.stop())audio_error(*app);
+                    continue;
+                }
                 app->opening.tick();
                 if(app->title_effect_phase==0&&app->opening.frame>=Opening::hold_end){
                     app->title_effect_phase=1;
@@ -2711,9 +3918,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             }
             return 0;
         }
+#ifndef __EMSCRIPTEN__
         if(app->smoke) {
             KillTimer(hwnd, 1);
-            for(unsigned f:{0u,20u,49u,67u,68u,73u,78u,85u,100u,121u}) {
+            for(unsigned f:{0u,20u,49u,67u,68u,73u,78u,85u,Opening::flash_end,Opening::flash_end+6,Opening::end-1}) {
                 app->opening.active=true;app->opening.frame=f;
                 const auto frame=opening_frame(*app);app->check(frame.pixels.size()==640*400);
                 InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
@@ -2780,7 +3988,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             const int initial_rank=app->menu.rank;
             option_key('Z');app->check(app->menu.rank==initial_rank);
             option_key(VK_RIGHT);app->check(app->menu.option()==Option::Rank&&app->menu.rank==Menu::ring(initial_rank,1,4));
-            option_key(VK_TAB);option_key(VK_DOWN);option_key(VK_DOWN);
+            option_key(VK_TAB);option_key(VK_DOWN);
             app->check(app->menu.option()==Option::Fullscreen);
             RECT windowed{},full{},restored{};GetWindowRect(hwnd,&windowed);
             option_key(VK_RIGHT);GetWindowRect(hwnd,&full);
@@ -2790,31 +3998,47 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             app->check(!app->window_fullscreen&&!app->menu.fullscreen&&EqualRect(&windowed,&restored));
             option_key(VK_DOWN);app->check(app->menu.option()==Option::Hitboxes);
             using Hitboxes=soew::HitboxMode;
+            using Tools=soew::PracticeToolsPanel;
             const auto initial_hitboxes=app->menu.hitboxes;
-            option_key(VK_RIGHT);option_key(VK_RIGHT);
-            app->check(app->menu.hitboxes==static_cast<Hitboxes>(Menu::ring(static_cast<int>(initial_hitboxes),2,3)));
-            option_key(VK_LEFT);
+            const auto initial_autofire=app->menu.option_value(Option::Autofire);
+            option_key(VK_F12);app->check(app->practice_tools.open);
+            app->practice_tools.focus=Tools::first_setting;
+            option_key(VK_RIGHT);
             app->check(app->menu.hitboxes==static_cast<Hitboxes>(Menu::ring(static_cast<int>(initial_hitboxes),1,3)));
+            option_key(VK_DOWN);option_key(VK_RETURN);
+            app->check(app->menu.option_value(Option::Autofire)==Menu::ring(initial_autofire,1,3));
+            option_key(VK_F12);app->check(!app->practice_tools.open&&app->menu.option()==Option::Hitboxes);
             option_key(VK_LEFT);app->check(app->menu.hitboxes==initial_hitboxes);
-            option_key(VK_DOWN);app->check(app->menu.option()==Option::Language);
+            for(int i=0;i<4;++i)option_key(VK_DOWN);
+            app->check(app->menu.option()==Option::Focus&&app->menu.focus_enabled);
+            option_key(VK_LEFT);app->check(!app->menu.focus_enabled);
+            option_key(VK_RIGHT);app->check(app->menu.focus_enabled);
+            option_key(VK_TAB);app->check(app->menu.option()==Option::Autofire);
+            option_key(VK_LEFT);app->check(app->menu.option_value(Option::Autofire)==initial_autofire);
+            option_key(VK_TAB);
+            for(int i=0;i<3;++i)option_key(VK_UP);
+            app->check(app->menu.option()==Option::Language);
             const auto initial_language=app->menu.language;
             InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
             auto initial_options=app->frames[0];compose_options(initial_options,app->font,app->menu,app->settings_warning);
-            option_key(VK_RIGHT);
+            const int target_language=Menu::ring(static_cast<int>(initial_language),1,4);
+            option_key(VK_F12);app->check(app->practice_tools.open);
+            app->practice_tools.focus=Tools::first_language+target_language;
+            option_key(VK_RETURN);option_key(VK_F12);
             InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
             auto translated_options=app->frames[0];compose_options(translated_options,app->font,app->menu,app->settings_warning);
             app->check(app->menu.language!=initial_language&&translated_options.pixels!=initial_options.pixels);
             if(!app->evidence_dir.empty()){
-                const bool jp=initial_language==soew::Language::Japanese;
-                dump(initial_options,app->evidence_dir/(jp?"options-ja.bmp":"options-en.bmp"));
-                dump(translated_options,app->evidence_dir/(jp?"options-en.bmp":"options-ja.bmp"));
+                const auto options_path=[&](soew::Language lang){return app->evidence_dir/(std::string("options-")+soew::Settings::language_id(lang)+".bmp");};
+                dump(initial_options,options_path(initial_language));
+                dump(translated_options,options_path(app->menu.language));
             }
             option_key(VK_LEFT);
             app->check(app->menu.language==initial_language);
-            option_key(VK_TAB);option_key(VK_DOWN);app->check(app->menu.option()==Option::StageIntro&&app->menu.stage_intro);
+            option_key(VK_DOWN);app->check(app->menu.option()==Option::StageIntro&&app->menu.stage_intro);
             option_key(VK_LEFT);app->check(!app->menu.stage_intro);
             option_key(VK_RIGHT);app->check(app->menu.stage_intro);
-            option_key(VK_DOWN);option_key(VK_TAB);app->check(app->menu.option()==Option::Back);
+            option_key(VK_DOWN);option_key(VK_DOWN);option_key(VK_DOWN);app->check(app->menu.option()==Option::Back);
             option_key(VK_RETURN);app->check(!app->menu.options&&app->menu.selected==3);
             app->menu.selected=2;app->menu.update(0);
             SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);app->check(app->scores_visible&&app->scores.has_value());
@@ -3163,7 +4387,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             app->menu.music=1;
             app->menu.shot_screen=false;app->menu.music_room=true;app->menu.options=false;
             for(unsigned i=0;i<40;++i){app->menu.update(0);SendMessageW(hwnd,WM_KEYDOWN,i%2?VK_UP:VK_DOWN,0);UpdateWindow(hwnd);app->check(app->composed.pixels.size()==640*400);SendMessageW(hwnd,WM_KEYUP,i%2?VK_UP:VK_DOWN,0);}
-            app->menu.music_room=false;app->menu.options=false;app->menu.selected=6;app->menu.allowed=true;SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);app->check(app->practice_visible);InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
+            app->menu.music_room=false;app->menu.options=false;app->menu.selected=Menu::practice_entry;app->menu.allowed=true;
+            SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);app->check(app->menu.practice_shot_select()&&!app->practice_visible);
+            SendMessageW(hwnd,WM_KEYUP,VK_RETURN,0);SendMessageW(hwnd,WM_KEYDOWN,VK_RETURN,0);
+            app->check(app->practice_visible&&!app->menu.shot_screen&&!app->stage_scene);
+            InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
             if(!app->evidence_dir.empty())dump(practice_frame(*app),app->evidence_dir/"practice-menu.bmp");
             app->practice_menu.spec=soew::PracticeSpec{};app->practice_menu.spec.dynamic_rank=-6;begin_practice(*app,app->practice_menu.spec);for(unsigned step=0;step<250&&app->practice_builder;++step)advance_practice(*app);app->check(app->stage_scene&&app->practice_session&&app->stage_scene->meira_enabled&&app->playing_track==7);InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);
             app->check(app->stage_scene->life.playperf==app->practice_session->recipe.dynamic_rank&&app->stage_scene->bullet_core.playperf==app->practice_session->recipe.dynamic_rank);
@@ -3216,9 +4444,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const auto title_samples=app->audio.submitted();
                 const auto check_replay_audio=[&]{
                     const auto before=app->audio.submitted();
-                    const auto begin=GetTickCount64();
+                    const auto begin=host_ms();
                     app->timed_test=true; // Exercise the real timer without depending on window activation.
-                    while(app->audio.active()&&app->audio.submitted()==before&&GetTickCount64()-begin<1000){
+                    while(app->audio.active()&&app->audio.submitted()==before&&host_ms()-begin<1000){
                         if(WaitForSingleObject(app->audio.event(),20)==WAIT_FAILED)break;
                         SendMessageW(hwnd,WM_TIMER,2,0);
                     }
@@ -3249,6 +4477,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             }
             DestroyWindow(hwnd);
         }
+#endif
         return 0;
     case WM_DESTROY: cancel_gameplay_audio(*app);if(app->practice_audio_cancel)app->practice_audio_cancel->store(true,std::memory_order_relaxed);
         if(app->title_demo)cancel_title_demo_work(*app->title_demo);
@@ -3257,25 +4486,180 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(hwnd, message, w, l);
 }
+bool locked_display_active(HWND hwnd,const App &app){
+    if(app.smoke||app.timed_test||app.score_timed_test||app.async_practice_test||app.retry_probe.mode>=0||
+       !app.focused||app.minimized||app.resizing||app.practice_tools.open||GetForegroundWindow()!=hwnd)return false;
+    if(app.stage_scene)return !app.stage_intro.active()&&!app.ending_player&&!app.replay_menu.active()&&
+        !app.practice_retry&&!app.score_release&&app.score_review==App::ScoreReview::None&&app.stage_scene->motion_active();
+    if(app.title_demo&&title_demo_foreground(hwnd,app)){
+        if(const auto *scene=app.title_demo->controller.scene())return scene->motion_active();
+    }
+    return false;
+}
+struct HostDisplay {
+    soew::DisplayCadence cadence;
+    std::uint64_t last_frame_us=0;
+    bool update(HWND hwnd,App &app){
+        const bool precise=locked_display_active(hwnd,app);
+        if(precise==app.display_frames_active)return false;
+        app.display_frames_active=precise;
+        app.frame_rate.reset();
+        if(precise){
+            cadence.reset(host_us());last_frame_us=0;app.locked_clock={};
+        }else{
+            const auto now=host_ms();
+            app.stage_clock.reset(now);
+            if(app.title_demo)app.title_demo->clock.reset(now);
+        }
+        return true;
+    }
+    bool present_if_due(HWND hwnd,App &app,std::uint64_t now){
+        if(!cadence.consume(now))return false;
+        const auto elapsed_ms=last_frame_us?now/1000-last_frame_us/1000:0;
+        const auto lost_ms=cadence.late_us>=cadence.period_numerator()/cadence.rate/2?cadence.late_us/1000:0;
+        app.locked_timing={elapsed_ms,std::min(elapsed_ms,lost_ms)};
+        last_frame_us=now;
+        app.paced_paint_due=true;
+        InvalidateRect(hwnd,nullptr,FALSE);
+        SendMessageW(hwnd,WM_TIMER,2,0);
+        if(app.paced_paint_due)UpdateWindow(hwnd);
+        app.paced_paint_due=false;
+        return true;
+    }
+};
+void run_window_loop(HWND hwnd,App &app){
+#ifdef __EMSCRIPTEN__
+    browser_frame_callback([](HWND window,void *state)->double{
+        static HostDisplay display;
+        auto &app=*static_cast<App *>(state);
+        display.update(window,app);
+        if(!app.display_frames_active){
+            SendMessageW(window,WM_TIMER,2,0);
+            return 10;
+        }
+        display.present_if_due(window,app,host_us());
+        const auto now=host_us(), due=display.cadence.deadline();
+        return now<due?(due-now)/1000.0:0;
+    },hwnd,&app);
+#else
+    struct DisplayTimer {
+        HANDLE handle=nullptr;
+        ~DisplayTimer(){if(handle)CloseHandle(handle);}
+        void wait(std::uint64_t delay_us){
+            if(!handle){
+                handle=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+                if(!handle)handle=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+            }
+            LARGE_INTEGER due{};due.QuadPart=-static_cast<LONGLONG>(delay_us*10);
+            if(!handle||!SetWaitableTimer(handle,&due,0,nullptr,nullptr,FALSE)||
+               MsgWaitForMultipleObjectsEx(1,&handle,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE)==WAIT_FAILED)
+                throw std::runtime_error("Display frame timer failed");
+        }
+    } timer;
+    HostDisplay display;
+    MSG msg{};
+    for(;;){
+        if(display.update(hwnd,app)){
+            if(app.display_frames_active){
+                KillTimer(hwnd,2);
+            }
+            else{
+                if(PeekMessageW(&msg,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE))break;
+                if(!SetTimer(hwnd,2,10,nullptr))throw std::runtime_error("Opening timer failed");
+            }
+        }
+        if(app.display_frames_active){
+            // Service a due frame before ordinary messages so a busy queue
+            // cannot hold up simulation/presentation until it becomes empty.
+            if(display.present_if_due(hwnd,app,host_us())){
+                // Even when rendering runs over budget, let input/close through.
+                if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))continue;
+            }else if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+                const auto before_wait=host_us();
+                if(before_wait<display.cadence.deadline())timer.wait(display.cadence.deadline()-before_wait);
+                continue;
+            }
+            if(msg.hwnd==hwnd&&msg.message==WM_TIMER&&msg.wParam==2)continue;
+        }else{
+            const auto status=GetMessageW(&msg,nullptr,0,0);
+            if(status<0)throw std::runtime_error("Windows message loop failed");
+            if(!status)break;
+        }
+        if(msg.message==WM_QUIT)break;
+        TranslateMessage(&msg);DispatchMessageW(&msg);
+    }
+#endif
+}
+#ifdef __EMSCRIPTEN__
+extern "C" {
+EMSCRIPTEN_KEEPALIVE int soew_full_start();
+EMSCRIPTEN_KEEPALIVE int soew_full_import_replay();
+}
+namespace { App browser_app; HWND browser_hwnd; }
+extern "C" EMSCRIPTEN_KEEPALIVE void soew_full_fullscreen_changed(bool enabled){
+    browser_app.window_fullscreen=enabled;
+    browser_app.dialogue_hold.clear();
+    browser_app.stage_clock.reset(host_ms());
+}
+int soew_full_import_replay(){
+    try{
+        launch_replay(browser_app,"/soew/import.rep");
+        caption(browser_hwnd,browser_app);InvalidateRect(browser_hwnd,nullptr,FALSE);
+        return 1;
+    }catch(const std::exception &error){
+        std::cerr<<"Cannot play replay: "<<error.what()<<'\n';
+        auto &app=browser_app;
+        app.notice=app.tr(L"リプレイを再生できませんでした",L"Cannot play replay",L"无法回放录像",L"無法重播錄影");
+        caption(browser_hwnd,app);InvalidateRect(browser_hwnd,nullptr,FALSE);
+        return 0;
+    }
+}
+int soew_full_start(){
+    constexpr int argc=1;
+    wchar_t program[]=L"soew";
+    wchar_t *argv[]={program};
+#else
 int wmain(int argc, wchar_t **argv) {
+#endif
     try {
+#ifndef __EMSCRIPTEN__
+        if(argc==4&&std::wstring_view(argv[1])==L"--export-web-glyphs"){
+            export_web_glyphs(argv[2],argv[3]);
+            return 0;
+        }
+#endif
+#ifdef __EMSCRIPTEN__
+        const fs::path install_dir="/soew";
+        fs::path assets=install_dir/"content";
+#else
         wchar_t executable[32768];
         const auto len = GetModuleFileNameW(nullptr, executable, 32768);
         if(len == 0 || len >= 32768) throw std::runtime_error("Executable path unavailable");
         fs::path assets = fs::path(executable).parent_path() / "content";
-        fs::path evidence_dir,host_perf_log;
         const fs::path install_dir=fs::path(executable).parent_path();
+#endif
+        fs::path evidence_dir,host_perf_log;
         fs::path settings_dir=install_dir/"user", replay_file;
         const bool portable=fs::is_regular_file(install_dir/"portable.ini");
         if(portable)settings_dir=install_dir/"save"; // Keep earlier user/ files untouched.
         bool settings_probe=false,explicit_settings_dir=false,stage4_trial=false,stage5_trial=false,stage5_mainline=false,extra_trial=false,extra_candidate=false;
         int extra_shot=-1;
-        bool stage_dump_fire=false,stage_dump_bomb=false,stage_dump_protected=false,rika_probe=false,preboss_dump=false;
+        bool stage_dump_fire=false,stage_dump_bomb=false,stage_dump_protected=false,rika_probe=false,preboss_dump=false,assist_dump=false;
         unsigned rika_probe_damage=0;
         unsigned stage_dump_ticks=0;
         int stage_dump_id=-1;
         unsigned score_frame_number=0;
-        std::optional<soew::Language> language_override;
+        std::optional<unsigned> opening_dump,zunsoft_dump;
+        std::optional<soew::Language> language_override,practice_language_override;
+        const auto language_id=[](std::wstring_view value){
+            for(const auto lang:soew::PracticeToolsPanel::choices)
+                if(value==soew::Settings::wide_language_id(lang))return lang;
+            throw std::runtime_error("Expected language ID ja, en, zh-Hans or zh-Hant");
+        };
+        using PracticePage=soew::PracticePanel::Page;
+        std::optional<PracticePage> practice_dump;
+        bool practice_shots_dump=false;
+        std::optional<soew::PracticeToolsPanel::Mode> practice_tools_dump;
         RetryHostProbe retry_probe;
         auto &retry_mode=retry_probe.mode,&retry_chapter=retry_probe.chapter,&retry_stage=retry_probe.stage,&retry_samples=retry_probe.sample_count;
         using RetrySection=soew::PracticeSection;
@@ -3286,14 +4670,8 @@ int wmain(int argc, wchar_t **argv) {
             const std::wstring arg = argv[i];
             if(arg == L"--assets" && i + 1 < argc) assets = argv[++i];
             else if(arg == L"--replay" && i + 1 < argc) replay_file = argv[++i];
-            else if(arg == L"--language" && i + 1 < argc){
-                const std::wstring_view value=argv[++i];
-                if(value==L"ja")language_override=soew::Language::Japanese;
-                else if(value==L"en")language_override=soew::Language::English;
-                else if(value==L"zh-Hans")language_override=soew::Language::ChineseSimplified;
-                else if(value==L"zh-Hant")language_override=soew::Language::ChineseTraditional;
-                else throw std::runtime_error("Expected --language ja, en, zh-Hans or zh-Hant");
-            }
+            else if(arg == L"--language" && i + 1 < argc)language_override=language_id(argv[++i]);
+            else if(arg == L"--practice-language" && i + 1 < argc)practice_language_override=language_id(argv[++i]);
             else if(arg == L"--smoke-evidence" && i + 1 < argc) {evidence_dir=argv[++i];}
             else if(arg == L"--host-perf" && i + 1 < argc){
                 host_perf_log=argv[++i];
@@ -3304,11 +4682,24 @@ int wmain(int argc, wchar_t **argv) {
             else if(arg == L"--settings-probe")settings_probe=true;
             else if(arg == L"--settings-dir" && i + 1 < argc) {explicit_settings_dir=true;settings_dir=argv[++i];if(settings_dir.empty())throw std::runtime_error("Empty settings directory");}
             else if(arg == L"--dump" && i + 1 < argc) { dump_path = argv[++i]; dump_only = true; }
+            else if(arg == L"--opening-frame" && i + 1 < argc)opening_dump=std::stoul(argv[++i]);
+            else if(arg == L"--zunsoft-frame" && i + 1 < argc)zunsoft_dump=std::stoul(argv[++i]);
+            else if(arg == L"--practice-menu" && i + 1 < argc){
+                const std::wstring_view page=argv[++i];
+                if(page==L"shots")practice_shots_dump=true;
+                else if(page==L"stages")practice_dump=PracticePage::Stages;
+                else if(page==L"setup")practice_dump=PracticePage::Setup;
+                else if(page==L"language"||page==L"tools"){
+                    practice_dump=PracticePage::Setup;
+                    practice_tools_dump=page==L"language"?soew::PracticeToolsPanel::Mode::Setup:soew::PracticeToolsPanel::Mode::Practice;
+                }else throw std::runtime_error("Expected --practice-menu shots, stages, setup, language or tools");
+            }
             else if(arg == L"--stage-fire")stage_dump_fire=true;
             else if(arg == L"--stage-bomb")stage_dump_bomb=true;
             else if(arg == L"--stage-protected")stage_dump_protected=true;
             else if(arg == L"--rika-probe")rika_probe=true;
             else if(arg == L"--preboss-dump")preboss_dump=true;
+            else if(arg == L"--practice-assist-dump")assist_dump=true;
             else if(arg == L"--rika-damage"&&i+1<argc){rika_probe_damage=std::stoul(argv[++i]);if(rika_probe_damage>2260)throw std::runtime_error("Invalid diagnostic Rika damage");}
             else if(arg == L"--stage-ticks"&&i+1<argc){stage_dump_ticks=std::stoul(argv[++i]);if(stage_dump_ticks>100000)throw std::runtime_error("Scene tick limit exceeded");}
             else if(arg == L"--stage-dump"&&i+1<argc){stage_dump_id=std::stoi(argv[++i]);if(stage_dump_id<0||stage_dump_id>5)throw std::runtime_error("Invalid scene index");}
@@ -3365,6 +4756,11 @@ int wmain(int argc, wchar_t **argv) {
             throw std::runtime_error("--force-exact-retry requires --retry-benchmark");
         if(retry_probe.disable_intro&&(retry_mode<0||retry_probe.section!=RetrySection::StageStart))
             throw std::runtime_error("--retry-intro-off requires a stage-start retry benchmark");
+        if((practice_dump||practice_shots_dump)&&!dump_only)throw std::runtime_error("--practice-menu requires --dump");
+        if((opening_dump||zunsoft_dump)&&!dump_only)throw std::runtime_error("Startup frame requires --dump");
+        if(practice_language_override&&!(practice_dump||practice_shots_dump||assist_dump))
+            throw std::runtime_error("--practice-language requires a practice menu or assist dump");
+        if(assist_dump&&(!dump_only||stage_dump_id<0))throw std::runtime_error("--practice-assist-dump requires --stage-dump and --dump");
         const bool diagnostic=smoke||test||dump_only||timed_test||score_timed_test||async_practice_test||settings_probe||stage_dump_id>=0||rika_probe||preboss_dump||options_dump||shots_dump||scores_dump||music_dump;
         if(!replay_file.empty()&&(diagnostic||stage4_trial||stage5_trial||stage5_mainline||extra_trial||extra_candidate))throw std::runtime_error("Replay is a standalone launch mode");
         const bool interactive_title=!diagnostic&&replay_file.empty()&&!stage4_trial&&!stage5_trial&&!extra_trial;
@@ -3398,10 +4794,17 @@ int wmain(int argc, wchar_t **argv) {
             Frame sample{640,400,std::vector<std::uint32_t>(640*400,0)};
             jp_text(sample,L"演出",10,10,0xffffff);++jp_checks;
             if(std::count_if(sample.pixels.begin(),sample.pixels.end(),[](auto p){return p!=0;})<10)throw std::runtime_error("Japanese glyph rendering failed");
-            std::cout << "viewport_checks=" << checks + 2 << " menu_checks=" << test_menu() << " japanese_checks=" << jp_checks << " chinese_ascii_checks=" << test_chinese_ascii() << " opening_checks=" << test_opening() << " failures=0\n"; return 0;
+            test_live_assist_host();
+            test_opening_composition();
+            std::cout << "viewport_checks=" << checks + 2 << " menu_checks=" << test_menu() << " japanese_checks=" << jp_checks << " chinese_ascii_checks=" << test_chinese_ascii() << " chinese_ending_checks=" << test_chinese_ending() << " english_dialogue_checks=" << test_english_dialogue() << " opening_checks=" << test_opening() << " zunsoft_checks=" << soew::test_zunsoft_opening() << " failures=0\n"; return 0;
         }
         if(async_practice_test&&(smoke||test||dump_only||timed_test||score_timed_test))throw std::runtime_error("Async practice test cannot be combined with other test modes");
-        App app{};app.assets_root=assets;app.evidence_dir=evidence_dir;app.async_practice_test=async_practice_test;app.async_exit_test=async_exit_test;
+#ifdef __EMSCRIPTEN__
+        App &app=browser_app;
+#else
+        App app{};
+#endif
+        app.assets_root=assets;app.evidence_dir=evidence_dir;app.async_practice_test=async_practice_test;app.async_exit_test=async_exit_test;
         if(title_demo)app.title_demo.emplace();
         if(!host_perf_log.empty())app.host_perf=std::make_unique<HostPerf>();
         if(!evidence_dir.empty()&&(!smoke||!fs::is_directory(evidence_dir)))throw std::runtime_error("Smoke evidence requires existing isolated directory");
@@ -3409,14 +4812,18 @@ int wmain(int argc, wchar_t **argv) {
         app.retry_probe.require_checkpoint=require_retry_checkpoint;app.retry_probe.force_exact=force_exact_retry;
         app.practice_menu.capabilities=soew::practice_capabilities();
         app.replay_dir=explicit_settings_dir?settings_dir.parent_path()/"rep":install_dir/"rep";
+#ifdef __EMSCRIPTEN__
+        app.menu.akyu_available=fs::exists(assets/"akyu.pack");
+#endif
         app.settings_enabled=replay_file.empty()&&!(extra_trial||stage4_trial||stage5_trial||async_practice_test||smoke||test||dump_only||timed_test||score_timed_test||stage_dump_id>=0||rika_probe||preboss_dump);
         soew::validate_locale_assets(assets);
         try { app.chinese_text=soew::ChineseDisplayPack::load(assets,[&](std::string_view text){verify_chinese_manifest(assets,text);}); }
         catch(const std::exception& error){std::cerr<<"Chinese display pack unavailable: "<<error.what()<<'\n';}
-        app.menu.set_chinese_available(app.chinese_text.has_value());
+        try { app.chinese_story=soew::ChineseDisplayPack::load(assets,[](std::string_view){},soew::ChineseDisplayPack::Scope::Story); }
+        catch(const std::exception& error){std::cerr<<"Chinese story pack unavailable: "<<error.what()<<'\n';}
         if(app.settings_enabled){
             app.settings.emplace(settings_dir/"soew-settings.json");
-            app.settings->load().apply(app.menu);
+            const auto settings=app.settings->load();settings.apply(app.menu);app.practice_tools.options=settings.practice_advanced;
             std::ifstream replay_preferences(settings_dir/"replay-options.txt",std::ios::binary);
             char option[5]{};replay_preferences.read(option,sizeof(option));
             if(replay_preferences.gcount()==4&&std::string_view(option,4)=="off\n")app.replay_recording=false;
@@ -3427,18 +4834,24 @@ int wmain(int argc, wchar_t **argv) {
         if(!replay_file.empty()){
             soew::SettingsStore preferences(settings_dir/"soew-settings.json");
             const auto settings=preferences.load();
-            app.menu.set_language_preference(settings.language);
+            app.menu.language=settings.language;
             app.menu.stage_intro=settings.stage_intro;
+            app.menu.smooth_background=settings.smooth_background;
         }
         if(language_override){
             if(app.settings_enabled)throw std::runtime_error("--language requires a test, dump, or read-only replay mode");
-            if(soew::is_chinese(*language_override)&&!app.chinese_text)throw std::runtime_error("Requested Chinese display pack is unavailable");
-            app.menu.set_language_preference(*language_override);
+            app.menu.language=*language_override;
         }
-        app.legacy_content=!soew::has_locale_assets(assets);
-        if(app.legacy_content)std::cerr<<"Locale overlay missing; using legacy content files\n";
+        if(practice_language_override)app.menu.language=*practice_language_override;
+        app.wiki_english_story=!soew::has_locale_assets(assets);
         const auto title_root=soew::locale_asset(assets,app.menu.language,"OP2.PI").parent_path();
         app.frames={load(title_root, "OP2.PI", true), load(assets, "OP.PI", false), load(assets, "TSELECT.PI", false)};
+        const auto select=th03::assets::decode_pi(read(assets / "TSELECT.PI"));
+        if(!select || !select->palette)throw std::runtime_error("Selection palette unavailable");
+        const auto rgb=[](const th03::assets::Rgb4 &c){return (std::uint32_t(c.r)*17<<16)|(std::uint32_t(c.g)*17<<8)|(std::uint32_t(c.b)*17);};
+        app.selected_color=rgb(select->palette->colors[12]);
+        app.unselected_color=rgb(select->palette->colors[7]);
+        app.portraits={load(assets,"TS1.PI",false,&*select->palette),load(assets,"TS2.PI",false,&*select->palette),load(assets,"TS3.PI",false,&*select->palette)};
         try{app.stage_intro_art=load(assets,"EYE.PI",false);}
         catch(const std::exception &error){std::cerr<<"Stage intro unavailable: "<<error.what()<<'\n';}
         const auto font_bytes=read(assets / "MIKOFT.BFT");
@@ -3452,15 +4865,31 @@ int wmain(int argc, wchar_t **argv) {
         app.font=std::move(*font);
         app.menu.options=options_dump;
         app.menu.shot_screen=shots_dump;
-        const auto select=th03::assets::decode_pi(read(assets / "TSELECT.PI"));
-        if(!select || !select->palette)throw std::runtime_error("Selection palette unavailable");
-        const auto rgb=[](const th03::assets::Rgb4 &c){return (std::uint32_t(c.r)*17<<16)|(std::uint32_t(c.g)*17<<8)|(std::uint32_t(c.b)*17);};
-        app.selected_color=rgb(select->palette->colors[12]);
-        app.unselected_color=rgb(select->palette->colors[7]);
-        app.portraits={load(assets,"TS1.PI",false,&*select->palette),load(assets,"TS2.PI",false,&*select->palette),load(assets,"TS3.PI",false,&*select->palette)};
         std::cout << "gaiji_glyphs=" << app.font.glyphs.size() << '\n';
-        try{app.scores=soew::decode_scores(read(assets/"HUUHI.DAT"));std::cout<<"score_records=50 checksums=valid\n";}catch(const std::exception &e){app.score_error=e.what();std::cout<<"score_unavailable="<<app.score_error<<'\n';}
+        try{
+            const auto file=assets/"HUUHI.DAT";
+            if(fs::exists(file)){
+                app.scores=soew::decode_scores(read(file));std::cout<<"score_records=50 checksums=valid\n";
+            }else app.scores=soew::default_scores();
+        }catch(const std::exception &e){app.score_error=e.what();std::cout<<"score_unavailable="<<app.score_error<<'\n';}
         if(app.scores){const auto status=soew::clear_status(*app.scores);app.menu.unlocked=status.unlocked;app.menu.cleared_main=status.main;app.menu.cleared_extra=status.extra;std::cout<<"extra_unlocked="<<status.unlocked<<" main_clears="<<status.main[0]<<status.main[1]<<status.main[2]<<" extra_clears="<<status.extra[0]<<status.extra[1]<<status.extra[2]<<'\n';}
+        if(practice_shots_dump){
+            auto frame=app.frames[2];
+            app.menu.begin_practice_shot_select(app.practice_menu.spec.shot);
+            compose_shots(frame,app.portraits,app.menu,app.selected_color,app.unselected_color);
+            dump(frame,dump_path);
+            return 0;
+        }
+        if(practice_dump){
+            app.practice_panel.open(app.practice_menu,*practice_dump);
+            auto frame=practice_frame(app);
+            if(practice_tools_dump){
+                app.practice_tools.toggle(true,false,*practice_tools_dump);
+                draw_practice_tools(frame,app);
+            }
+            dump(frame,dump_path);
+            return 0;
+        }
         auto score_palette=th03::assets::decode_rgb48(read(assets/"OP_H.RGB"));
         if(!score_palette)throw std::runtime_error("Score palette invalid");
         for(unsigned i=0;i<16;++i)app.score_palette[i]=rgb(score_palette->colors[i]);
@@ -3473,10 +4902,22 @@ int wmain(int argc, wchar_t **argv) {
             for(unsigned pixel=0;pixel<64*32;++pixel){std::uint8_t color=0;for(unsigned plane=0;plane<4;++plane)if(bitmap->color_planes[plane].at(pixel/8)&(0x80>>(pixel%8)))color|=1<<plane;app.score_logo[cel].indices[pixel]=color;}
         }
         std::cout<<"score_logo=2x64x32 transparent="<<unsigned(app.score_transparent)<<'\n';
-        app.music_background=load(assets,"OP3.PI",false);
+        // TH02's original all-clear illustration, darkened once for text contrast.
+        app.replay_background=load(assets,"ALL.PI",false);
+        for(auto &pixel:app.replay_background.pixels)pixel=((pixel&0xfefefeu)>>1)+0x080a14;
+        app.hiscore_background=load(assets,"ED09.PI",false);
+        for(auto &pixel:app.hiscore_background.pixels)pixel=opening_tone(pixel,55,false);
         const auto music_pi=th03::assets::decode_pi(read(assets/"OP3.PI"));
-        if(!music_pi||!music_pi->palette)throw std::runtime_error("Music room palette missing");
+        if(!music_pi||!music_pi->palette||music_pi->image.width!=640||music_pi->image.height!=400)
+            throw std::runtime_error("Invalid music room OP3.PI");
         for(unsigned i=0;i<16;++i)app.music_palette[i]=rgb(music_pi->palette->colors[i]);
+        app.music_background={640,400,{}};
+        app.music_background.pixels.reserve(music_pi->image.indices.size());
+        app.music_blue_plane.reserve(music_pi->image.indices.size());
+        for(const auto index:music_pi->image.indices){
+            app.music_background.pixels.push_back(app.music_palette[index]);
+            app.music_blue_plane.push_back(app.music_palette[index|1]);
+        }
         for(const auto lang:{soew::Language::Japanese,soew::Language::English}){
             const auto comments=soew::decode_music_comments(read(soew::locale_asset(assets,lang,"MUSIC.TXT")));
             auto& localized_comments=app.music_comments[lang==soew::Language::English];
@@ -3486,6 +4927,11 @@ int wmain(int argc, wchar_t **argv) {
                 localized_comments[track][line]=std::move(value);
             }
         }
+        constexpr const char *wiki_music_files[]={"music-room.en.pack","music-room.zh-Hans.pack","music-room.zh-Hant.pack"};
+        for(unsigned i=0;i<std::size(wiki_music_files);++i){
+            const auto path=assets/wiki_music_files[i];
+            if(fs::exists(path))app.wiki_music[i+1]=load_wiki_music(path);
+        }
         if(fs::exists(assets/"GeneralUser-GS-SoftSynth-1.44.sf2"))app.soundfont=read(assets/"GeneralUser-GS-SoftSynth-1.44.sf2",40*1024*1024);
         for(unsigned i=0;i<15;++i){const auto path=assets/fs::path(std::string(soew::music_files[i])+"MD");if(fs::exists(path))app.midi_songs[i]=read(path);}
         if(fs::exists(assets/"HUUMA.EFC"))app.effect_bank=read(assets/"HUUMA.EFC");
@@ -3493,24 +4939,75 @@ int wmain(int argc, wchar_t **argv) {
         for(unsigned i=0;i<15;++i){const auto path=assets/fs::path(soew::music_files[i]);if(fs::exists(path)){app.songs[i]=read(path);++songs_loaded;}}
         std::cout<<"music_comments=15x20 audio=optional_FM_off songs="<<songs_loaded<<'\n';
         app.menu.music_room=music_dump;
-        if(dump_only&&music_dump){dump(music_frame(app.music_background,app.menu,app.current_music_comments(),app.music_palette,app.chinese_text?&*app.chinese_text:nullptr),dump_path);return 0;}
+        if(dump_only&&music_dump){compose_music_room(app);dump(app.composed,dump_path);return 0;}
         app.scores_visible=scores_dump;
         app.score_animation.frame=score_frame_number;
         if(scores_dump&&!app.scores)throw std::runtime_error(app.score_error);
         if(dump_only&&scores_dump){dump(score_frame(*app.scores,app.menu.rank,app.font,app.score_logo,app.score_palette,app.score_transparent,app.score_animation.frame,app.menu.language),dump_path);return 0;}
-        if(dump_only&&stage_dump_id>=0){launch_stage(app,stage_dump_id);if(rika_probe){app.stage_scene->bind_rika_battle({0,0,0,0,0,0});app.stage_scene->rika.damage_taken=std::uint16_t(rika_probe_damage);}for(unsigned i=0;i<stage_dump_ticks;++i){if(stage_dump_protected)app.stage_scene->life.invincibility=200;app.stage_scene->tick((stage_dump_fire?soew::Shot:0)|(stage_dump_bomb&&i==0?soew::Bomb:0));}if(preboss_dump){if(!app.stage_scene->dialogue.active())throw std::runtime_error("Map has not reached preboss dialogue");while(app.stage_scene->dialogue.phase==soew::StageDialogue::Phase::SlideIn||app.stage_scene->dialogue.phase==soew::StageDialogue::Phase::Text)app.stage_scene->tick(soew::Shot,true);}Frame frame{640,400,std::vector<std::uint32_t>(640*400)};app.stage_scene->render(frame.pixels);compose_dialogue_text(frame,*app.stage_scene,app.menu.language,app.chinese_text?&*app.chinese_text:nullptr);dump(frame,dump_path);return 0;}
+        if(dump_only&&stage_dump_id>=0){
+            launch_stage(app,stage_dump_id);
+            if(rika_probe){app.stage_scene->bind_rika_battle({0,0,0,0,0,0});app.stage_scene->rika.damage_taken=std::uint16_t(rika_probe_damage);}
+            for(unsigned i=0;i<stage_dump_ticks;++i){if(stage_dump_protected)app.stage_scene->life.invincibility=200;app.stage_scene->tick((stage_dump_fire?soew::Shot:0)|(stage_dump_bomb&&i==0?soew::Bomb:0));}
+            if(preboss_dump){if(!app.stage_scene->dialogue.active())throw std::runtime_error("Map has not reached preboss dialogue");while(app.stage_scene->dialogue.phase==soew::StageDialogue::Phase::SlideIn||app.stage_scene->dialogue.phase==soew::StageDialogue::Phase::Text)app.stage_scene->tick(soew::Shot,true);}
+            Frame frame{640,400,std::vector<std::uint32_t>(640*400)};app.stage_scene->render(frame.pixels);
+            compose_dialogue_text(frame,*app.stage_scene,app.menu.language,app.story_translation(),app.wiki_english_story);
+            if(assist_dump){
+                soew::mask_gameplay_tram(frame.pixels);
+                const auto &s=*app.stage_scene;
+                soew::HudState hud;hud.score=hud.high_score=s.score_core.score;hud.lives=s.life.lives;hud.bombs=s.life.bombs;hud.power=int(s.pickups.power);hud.difficulty=s.rank;
+                soew::draw_original_hud(frame.pixels,app.font,hud);
+                app.practice_assist.toggle(soew::PracticeTool::Invincible);app.practice_assist.toggle(soew::PracticeTool::AutoBomb);app.practice_assist.info=true;
+                draw_practice_assist(frame,app.practice_assist,app.menu.language);
+                draw_debug_info(frame,s,app.practice_session,true,app.menu.language);
+                const auto input=(stage_dump_fire?soew::Shot:0)|(stage_dump_bomb&&stage_dump_ticks==1?soew::Bomb:0);
+                soew::practice_keys::draw(frame.pixels,static_cast<std::uint16_t>(input));
+            }
+            dump(frame,dump_path);return 0;
+        }
         if(rika_probe)throw std::runtime_error("Rika probe currently requires --stage-dump and --dump; no normal game dialogue bypass");
-        if(dump_only) {
+        if(dump_only&&!opening_dump&&!zunsoft_dump) {
             auto frame=app.frames[shots_dump?2:0];
-            if(shots_dump)compose_shots(frame,app.portraits,app.font,app.menu,app.selected_color,app.unselected_color);
+            if(shots_dump)compose_shots(frame,app.portraits,app.menu,app.selected_color,app.unselected_color);
             else if(options_dump)compose_options(frame,app.font,app.menu,app.settings_warning);
             else compose_frontend(frame,app.font,app.menu);
             dump(frame,dump_path);std::cout<<"Menu dumped: 640x400 over OP2/OP.RGB\n";return 0;
         }
         const auto opening_pi=th03::assets::decode_pi(read(assets/"OP.PI"));
         if(!opening_pi||!opening_pi->palette)throw std::runtime_error("Opening palette unavailable");
+        app.opening_title_page=load(title_root,"OP2.PI",false,&*opening_pi->palette);
         app.opening_strips={load(assets,"OPA.PI",false,&*opening_pi->palette),load(assets,"OPB.PI",false,&*opening_pi->palette),load(assets,"OPC.PI",false,&*opening_pi->palette)};
+        if(opening_dump){
+            if(*opening_dump>Opening::end)throw std::runtime_error("TH02 opening frame out of range");
+            app.opening.frame=*opening_dump;
+            dump(opening_frame(app),dump_path);return 0;
+        }
         if(!replay_file.empty()||extra_trial||stage4_trial||stage5_trial||async_practice_test||smoke||skip_opening||options_dump||shots_dump||scores_dump||music_dump)app.opening.skip();
+        const auto zunsoft_root=assets/"zunsoft";
+        if((zunsoft_dump||(!timed_test&&(app.opening.active||skip_opening)))&&
+           fs::is_regular_file(zunsoft_root/"ZUN00.PI")){
+            ZunSoftAssets logo;
+            auto pi=th03::assets::decode_pi(read(zunsoft_root/"ZUN00.PI"));
+            if(!pi||!pi->palette||pi->image.width!=640||pi->image.height!=400)throw std::runtime_error("Invalid ZUN Soft logo image");
+            logo.logo=std::move(pi->image.indices);
+            std::ranges::transform(pi->palette->colors,logo.palette.begin(),rgb);
+            const std::array sheets{"ZUN02.BFT","ZUN04.BFT","ZUN01.BFT","ZUN03.BFT"};
+            constexpr std::array sheet_ends{8u,10u,18u,20u};
+            for(unsigned i=0;i<sheets.size();++i){
+                logo.cels.append(zunsoft_root/sheets[i]);
+                if(logo.cels.next!=sheet_ends[i])throw std::runtime_error("Unexpected ZUN Soft fireworks cel count");
+            }
+            logo.song=read(zunsoft_root/"LOGO.M");
+            if(fs::is_regular_file(zunsoft_root/"MIKO.EFC"))logo.effects=read(zunsoft_root/"MIKO.EFC");
+            app.zunsoft_assets=std::move(logo);
+        }
+        if(zunsoft_dump){
+            if(!app.zunsoft_assets||*zunsoft_dump>=soew::ZunSoftOpening::end)throw std::runtime_error("Missing ZUN Soft assets or frame out of range");
+            const auto &logo=*app.zunsoft_assets;
+            if(const auto audio=AudioPreview::prepare(logo.song,false,{},logo.effects);!audio)throw std::runtime_error(audio.error());
+            app.zunsoft.restart();
+            for(unsigned i=0;i<*zunsoft_dump;++i)app.zunsoft.tick();
+            dump(zunsoft_frame(logo,app.zunsoft),dump_path);return 0;
+        }
         app.stage4_trial=stage4_trial;app.stage5_trial=stage5_trial;app.stage5_mainline=stage5_mainline||extra_candidate;
         app.extra_trial=extra_trial;app.extra_candidate=extra_candidate;
         if(extra_shot>=0)app.extra_shot=unsigned(extra_shot);
@@ -3523,6 +5020,9 @@ int wmain(int argc, wchar_t **argv) {
         }
         refresh_extra_unlock(app);
         app.smoke = smoke;app.audio_test_silent=smoke||async_practice_test;app.gameplay_audio_enabled=true;
+#ifdef __EMSCRIPTEN__
+        const auto hwnd=browser_hwnd=browser_window(window_proc,&app);
+#else
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.lpfnWndProc=window_proc;
         wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"SoEWNativePrototype";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -3533,14 +5033,22 @@ int wmain(int argc, wchar_t **argv) {
         if(!RegisterClassExW(&wc)) throw std::runtime_error("Window class registration failed");
         const auto hwnd = CreateWindowW(wc.lpszClassName, app.tr(L"東方封魔録",L"Story of Eastern Wonderland"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, nullptr, nullptr, wc.hInstance, &app);
         if(!hwnd) throw std::runtime_error("Window creation failed");
+#endif
         if(app.menu.fullscreen&&!set_fullscreen(hwnd,app,true)){
             app.menu.fullscreen=false;app.settings_warning="Could not start in fullscreen mode";
         }
-        caption(hwnd, app); ShowWindow(hwnd, app.window_fullscreen?SW_SHOW:SW_SHOWNORMAL); UpdateWindow(hwnd);
+        if(app.opening.active)start_zunsoft(app);
+        caption(hwnd, app);
+#ifndef __EMSCRIPTEN__
+        ShowWindow(hwnd, app.window_fullscreen?SW_SHOW:SW_SHOWNORMAL);
+#endif
+        UpdateWindow(hwnd);
         if(smoke && !SetTimer(hwnd, 1, 200, nullptr)) throw std::runtime_error("Test timer failed");
         app.score_timed_test=score_timed_test;
-        app.timed_test=timed_test;app.test_started=GetTickCount64();app.clock.reset(app.test_started);
+        app.timed_test=timed_test;app.test_started=host_ms();app.clock.reset(app.test_started);
+#ifndef __EMSCRIPTEN__
         if(timed_test){SetWindowPos(hwnd,HWND_TOPMOST,20,20,1000,700,SWP_SHOWWINDOW);SetForegroundWindow(hwnd);SetFocus(hwnd);}
+#endif
         if(!replay_file.empty()){
             launch_replay(app,replay_file);
             caption(hwnd,app);InvalidateRect(hwnd,nullptr,FALSE);
@@ -3558,10 +5066,8 @@ int wmain(int argc, wchar_t **argv) {
             caption(hwnd,app);InvalidateRect(hwnd,nullptr,FALSE);
         }else if(!app.opening.active&&!app.title_audio_started){app.title_audio_started=true;start_preview(app,0);}
         if(!smoke && !SetTimer(hwnd,2,10,nullptr))throw std::runtime_error("Opening timer failed");
-        if(async_practice_test){app.async_practice_started=GetTickCount64();if(!SetTimer(hwnd,3,10,nullptr))throw std::runtime_error("Async test timer failed");}
-        MSG msg{}; BOOL status;
-        while((status = GetMessageW(&msg, nullptr, 0, 0)) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        if(status < 0) throw std::runtime_error("Windows message loop failed");
+        if(async_practice_test){app.async_practice_started=host_ms();if(!SetTimer(hwnd,3,10,nullptr))throw std::runtime_error("Async test timer failed");}
+        run_window_loop(hwnd,app);
         if(app.host_perf){
             std::ofstream log(host_perf_log,std::ios::out|std::ios::noreplace);
             if(!log)throw std::runtime_error("Could not create host performance report");

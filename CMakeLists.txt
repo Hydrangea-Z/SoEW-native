@@ -62,6 +62,61 @@ if(NOT SOEW_ZLIB_TARGET)
     set(SOEW_ZLIB_TARGET ZLIB::ZLIBSTATIC)
 endif()
 
+if(EMSCRIPTEN OR SOEW_BUILD_DEV_TOOLS)
+    if(EMSCRIPTEN)
+        set(soew_portable_target soew-web)
+        set(soew_portable_host web/runtime.cpp)
+    else()
+        set(soew_portable_target soew-replay-probe)
+        set(soew_portable_host web/replay_probe.cpp)
+    endif()
+    add_executable(${soew_portable_target} ${soew_portable_host}
+        "${TH98PORT_DIR}/src/assets/pi.cpp"
+        "${TH98PORT_DIR}/src/assets/rgb.cpp"
+        "${TH98PORT_DIR}/src/assets/bfnt.cpp")
+    target_compile_features(${soew_portable_target} PRIVATE cxx_std_23)
+    target_include_directories(${soew_portable_target} PRIVATE "${TH98PORT_DIR}/include")
+    target_link_libraries(${soew_portable_target} PRIVATE ${SOEW_ZLIB_TARGET})
+    target_compile_options(${soew_portable_target} PRIVATE -ffp-contract=off)
+endif()
+
+if(EMSCRIPTEN)
+    target_compile_options(soew-web PRIVATE -fwasm-exceptions)
+    target_link_options(soew-web PRIVATE --no-entry -fwasm-exceptions
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1
+        -sSTACK_SIZE=8388608 -sFILESYSTEM=1
+        "-sEXPORTED_RUNTIME_METHODS=FS,HEAPU8,HEAPU32,UTF8ToString")
+    set_target_properties(soew-web PROPERTIES SUFFIX ".mjs")
+    foreach(file index.html shell.mjs input.mjs clock.mjs)
+        configure_file("web/${file}" "${file}" COPYONLY)
+    endforeach()
+    set(th98 "${TH98PORT_DIR}")
+    add_executable(soew-full
+        src/main.cpp src/audio_preview.cpp src/mmd_preview_engine.cpp web/platform/platform.cpp
+        "${th98}/src/assets/pi.cpp" "${th98}/src/assets/rgb.cpp" "${th98}/src/assets/bfnt.cpp"
+        "${th98}/src/audio/pmd_opna.cpp" "${th98}/src/audio/pmd_shim.c" "${th98}/src/audio/fixed_resampler.cpp"
+        "${th98}/third_party/98fmplayer/fmdriver/fmdriver_common.c"
+        "${th98}/third_party/98fmplayer/fmdriver/fmdriver_pmd.c"
+        "${th98}/third_party/ymfm/src/ymfm_adpcm.cpp" "${th98}/third_party/ymfm/src/ymfm_opn.cpp"
+        "${th98}/third_party/ymfm/src/ymfm_pcm.cpp" "${th98}/third_party/ymfm/src/ymfm_ssg.cpp"
+        "${th98}/third_party/TinySoundFont/tsf.c")
+    target_include_directories(soew-full PRIVATE web/platform
+        "${th98}/include" "${th98}/src/audio" "${th98}/third_party/98fmplayer"
+        "${th98}/third_party/ymfm/src" "${th98}/third_party/TinySoundFont")
+    target_compile_features(soew-full PRIVATE cxx_std_23 c_std_11)
+    target_compile_options(soew-full PRIVATE -fwasm-exceptions -ffp-contract=off)
+    target_link_libraries(soew-full PRIVATE ${SOEW_ZLIB_TARGET})
+    target_link_options(soew-full PRIVATE --no-entry -fwasm-exceptions
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1
+        -sSTACK_SIZE=8388608 -sFILESYSTEM=1 -lidbfs.js
+        "-sEXPORTED_FUNCTIONS=_malloc,_free"
+        "-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,HEAPU8,HEAPU32,HEAP16")
+    set_target_properties(soew-full PROPERTIES SUFFIX ".mjs")
+    configure_file("web/full.mjs" "full.mjs" COPYONLY)
+    configure_file("web/glyph-cells.mjs" "glyph-cells.mjs" COPYONLY)
+    return()
+endif()
+
 add_executable(SoEW-Native-Prototype src/main.cpp
     "${TH98PORT_DIR}/src/assets/pi.cpp"
     "${TH98PORT_DIR}/src/assets/rgb.cpp"
@@ -494,6 +549,9 @@ endif()
 add_test(NAME soew_replay_menu_contract COMMAND soew-replay-menu-tests)
 if(SOEW_ASSETS)
 add_test(NAME soew_replay_session_contract COMMAND soew-replay-session-tests "${SOEW_ASSETS}")
+add_test(NAME soew_background_smoothing_contract COMMAND soew-replay-session-tests "${SOEW_ASSETS}" --background-smoothing)
+add_test(NAME soew_sprite_edges_contract COMMAND soew-replay-session-tests "${SOEW_ASSETS}" --sprite-edges)
+add_test(NAME soew_focus_mode_contract COMMAND soew-replay-session-tests "${SOEW_ASSETS}" --focus-mode)
 endif()
 add_executable(soew-collision-display-tests tests/test_collision_display.cpp
     "${TH98}/src/assets/pi.cpp" "${TH98}/src/assets/rgb.cpp" "${TH98}/src/assets/bfnt.cpp")
@@ -836,7 +894,7 @@ endif()
 # native_replay.hpp is header-only, so its users need both the includes and the archive.
 target_link_libraries(SoEW-Native-Prototype PRIVATE ${SOEW_ZLIB_TARGET})
 if(BUILD_TESTING)
-foreach(target soew-native-replay-tests soew-replay-session-tests
+foreach(target soew-native-replay-tests soew-replay-session-tests soew-practice-session-tests
                soew-collision-display-tests soew-dialogue-tests)
     target_link_libraries(${target} PRIVATE ${SOEW_ZLIB_TARGET})
 endforeach()

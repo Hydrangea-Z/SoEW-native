@@ -1,10 +1,12 @@
 #pragma once
+#include "render_motion.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace soew {
 enum class HitboxMode { Off, Self, All };
@@ -13,6 +15,7 @@ struct CollisionPoint {
     int x,y;
     constexpr bool operator==(const CollisionPoint &) const = default;
 };
+inline constexpr CollisionPoint player_projectile_offset{16,24};
 
 struct CollisionAxis {
     static constexpr int unbounded_low=std::numeric_limits<int>::min();
@@ -40,8 +43,34 @@ struct CollisionBounds {
 };
 
 constexpr CollisionBounds bullet_hit_window(CollisionPoint player,bool pellet){
+    // TH02 MAIN.EXE compares the two sprite origins, with an exclusive
+    // right edge and inclusive vertical edges. This is not a player-only box.
     return {CollisionAxis::half_open(player.x+(pellet?7:-3),player.x+(pellet?17:19)),
             CollisionAxis::closed(player.y+(pellet?12:4),player.y+(pellet?22:24))};
+}
+
+constexpr int bullet_center_offset(bool pellet){return pellet?4:8;}
+
+inline void draw_player_focus_point(std::span<std::uint32_t> pixels,CollisionPoint player,int view_shift_x=0){
+    // Keep the white core at the small pellet window's vertical midpoint.
+    // Its horizontal midpoint is half a pixel left of the sprite center.
+    constexpr auto pellet_y=bullet_hit_window({0,0},true).y;
+    constexpr int focus_offset_y=int((pellet_y.first()+pellet_y.last())/2)+bullet_center_offset(true);
+    constexpr std::array<std::string_view,9> shape={
+        "   ###   "," ##+++## "," #+rrr+# ","#+r...r+#","#+r.W.r+#",
+        "#+r...r+#"," #+rrr+# "," ##+++## ","   ###   "};
+    const auto center=RenderPoint::pixels(player.x+player_projectile_offset.x+view_shift_x,
+                                         player.y+focus_offset_y);
+    blit_motion_sprite(pixels,center.offset(-4,-4),9,9,[&](int x,int y)->std::uint32_t{
+        switch(shape[y][x]){
+        case '#':return 0x281020;
+        case '+':return 0xb7153d;
+        case 'r':return 0xff697d;
+        case '.':return 0xffd9dc;
+        case 'W':return 0xffffff;
+        default:return render_clear;
+        }
+    });
 }
 
 enum class CollisionSample { Projectile, Current, Front, FrontXCurrentY, Count };
@@ -94,7 +123,8 @@ inline void draw_collision_frame(std::span<std::uint32_t> pixels,const Collision
     const auto &player=frame.player[static_cast<unsigned>(CollisionSample::Projectile)];
     if(frame.mode==HitboxMode::Off||!player||pixels.size()<width*height)return;
     // This is the bullet check's sampled player position, not a sprite anchor.
-    const std::int64_t center_x=std::int64_t(player->x)+16,center_y=std::int64_t(player->y)+24;
+    const std::int64_t center_x=std::int64_t(player->x)+player_projectile_offset.x,
+                       center_y=std::int64_t(player->y)+player_projectile_offset.y;
     const auto dot=[&](std::int64_t x,std::int64_t y){
         if(x<left||x>=right||y<top||y>=bottom)return;
         // The battle renderer rotates each visible playfield row left one word.
@@ -117,10 +147,9 @@ inline void draw_collision_frame(std::span<std::uint32_t> pixels,const Collision
         if(x1>=left&&x1<right)for(auto y=clip_y1;y<=clip_y2;++y)dot(x1,y);
         if(x2!=x1&&x2>=left&&x2<right)for(auto y=clip_y1;y<=clip_y2;++y)dot(x2,y);
     };
-    const auto bullet_offset=[](bool pellet){return pellet?4:8;};
     if(frame.mode==HitboxMode::All){
         for(unsigned i=0;i<frame.bullet_count;++i){
-            const auto &bullet=frame.bullets[i];const int offset=bullet_offset(bullet.pellet);
+            const auto &bullet=frame.bullets[i];const int offset=bullet_center_offset(bullet.pellet);
             dot(std::int64_t(bullet.position.x)+offset+view_shift_x,std::int64_t(bullet.position.y)+offset+view_shift_y);
         }
         for(unsigned i=0;i<frame.hazard_count;++i){
@@ -128,7 +157,7 @@ inline void draw_collision_frame(std::span<std::uint32_t> pixels,const Collision
             outline(hazard.bounds,center_x-hazard.player.x,center_y-hazard.player.y);
         }
     }
-    for(bool pellet:{true,false})outline(bullet_hit_window(*player,pellet),bullet_offset(pellet),bullet_offset(pellet));
+    for(bool pellet:{true,false})outline(bullet_hit_window(*player,pellet),bullet_center_offset(pellet),bullet_center_offset(pellet));
     dot(center_x+view_shift_x,center_y+view_shift_y);
 }
 }

@@ -1,8 +1,12 @@
-# SoEW Native — a Windows port of 東方封魔録
+# SoEW Native — 東方封魔録 for Windows and the Web
 
 Native Win32 reimplementation of *Touhou Project 2: the Story of Eastern
 Wonderland* (TH02, 1997, PC-98), written from scratch in C++23 against the
 reverse-engineering research of [ReC98](https://github.com/nmlgc/ReC98).
+
+This is IxinorTyan's fork of [Hydrangea-Z/SoEW-native](https://github.com/Hydrangea-Z/SoEW-native).
+It brings the same single-player program to the browser via WebAssembly.
+See the [Web build guide](WEB.md) for setup and music sources.
 
 > **二次創作について / Unofficial fan project**
 > 本プロジェクトは東方Projectの二次創作です。原作およびその素材の権利は
@@ -14,8 +18,7 @@ reverse-engineering research of [ReC98](https://github.com/nmlgc/ReC98).
 
 ## Quick start (Windows x64)
 
-**Download the source, not a game installer.** Once you have access to this
-repository, use **Code → Download ZIP** or clone it. The source does not include
+Clone this repository or use **Code → Download ZIP**. The source does not include
 original game data. You need your **own Japanese TH02 `.HDI` image**. You do not
 need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
 
@@ -65,12 +68,77 @@ need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
   defeat effect), Marisa, Mima (both forms), and Sigma.
 * Practice (per-section and per-chapter), Replay recording/browsing/playback,
   Options, music room, high scores, endings.
-* Japanese and English presentation. The Japanese text and the English
-  translation are read from assets *you* extract from your own copy; no text is
-  bundled here.
+* Japanese, English, Simplified Chinese and Traditional Chinese settings.
+  The English Touhou Wiki translation covers Stages 1–5, Extra, and all
+  six regular endings.
 * Original-style menus: two-column Options with the original fonts and colours,
   left/right value editing.
 * MIDI (TinySoundFont) or FM (98fmplayer through libth03) audio.
+
+The TH02 opening uses the original title transition artwork and timing, with
+a softer flash instead of the rapid page flicker. The title finishes fading
+in before the menu labels appear. The Stage 3 opening explosion keeps its
+shake and sound with a gentler light pulse. To play the
+TH05 ZUN Soft fireworks first, import the opening from your own TH05 archive:
+
+```powershell
+py -3 tools/extract_zunsoft.py "D:/Games/TH05/kaiki1.dat" build/content
+```
+
+The extractor also accepts an original Japanese TH04 HDI or HDI.GZ; TH04
+shares this opening animation with TH05. No logo assets are bundled. Without
+them, startup plays the TH02 opening alone. Z, Enter, Space or Esc skips the
+current opening; `--skip-opening` skips both.
+
+Smooth Background is on by default. Its terrain filter reduces shimmer during
+scrolling without filtering the player, bullets, or HUD. The stage palette
+cycles, weather particles, and expanding rings remain animated with either
+setting. Stage 4's sun alternates visible and hidden on the original game
+pages, independently of display refresh. The first three bosses retain their
+stage effects, Marisa has her color-cycling starfield, and the Extra boss's
+rings remain visible between updates. Mima's palette transitions also
+interpolate in smooth mode.
+Her Stage 4 and Stage 5 entrances share the original contracting disc,
+two rings, and fade; Meira, Marisa, and the Extra boss keep their flash cues.
+Shot-hit sparks are half-transparent in either mode.
+
+Hold either Shift key during play to move at half speed and show a small dot
+centered vertically on Reimu's small-pellet hit window. It marks the center,
+not the shape or size of the window. Shift does not change the hit windows.
+As in the original game, a bullet that hits is
+removed before drawing. The Hitboxes option shows the actual collision
+windows for inspection. Shift is recorded in new replays and is not needed
+for playback.
+
+Practice uses the same shot selection screen as the main game. Choose Reimu's
+shot type with Left/Right, then use Up/Down or click a stage in the popup.
+Z or Enter confirms; X or Esc returns to the previous selection. The setup
+popup shows the starting point, difficulty, stocks and seed together. Drag the
+horizontal sliders to set power, lives, bombs, respawn bombs and dynamic rank.
+Left/Right still adjusts the selected value; click its number or press Enter
+on the row to type an exact value.
+
+Drag the top of any practice panel to move it. F12 opens or closes the
+translucent Practice Tools panel and pauses live play while open. It includes
+the Backspace assists, a game-speed slider (Apply, confirming the slider, or
+closing F12 commits the change without changing display refresh or music speed),
+last-life protection for F2, X/Shift/Z restrictions,
+forced focus, F6 phase timing, and a reaction test. During live play Shift+D/A/S
+toggles X/Shift/Z restrictions respectively. In Practice, Retry on Miss also
+enables Shift+F; both restart after 15 frames and skip the stage intro.
+Practice uses the same language as the game. Choose one of the four languages
+in F12 to update both immediately. F12 also works from the title menu and
+offers shortcuts to the same hitbox and autofire settings as Options.
+
+During live Story, Extra, or Practice play, Backspace opens the assist overlay. Click a row or use
+F1–F7 / U: invincibility, infinite lives, lock dynamic rank, infinite bombs,
+keep power on a miss, prevent boss timeouts, auto-bomb, and enemy invincibility.
+Tab toggles extra game info, including a key display above HiScore during live
+play and replay playback. The direction, Shift, Z and X indicators turn purple
+for active inputs and white otherwise. Tools start off and stay set across retries.
+A run that uses a battle assist cannot save a replay, submit a score, or record
+a clear unlock, even if the assist is turned off later. Opening the overlay or
+toggling extra info does not affect any of these. Replay playback is unchanged.
 
 This is a reimplementation, not a binary patch. The gameplay is based on the
 PC-98 code, but the port has not been verified frame for frame. The Windows
@@ -79,12 +147,16 @@ still differ from the original.
 
 ## Credits
 
-SoEW Native is maintained by Dr. Hydrangea Z ([Hydrangea-Z](https://github.com/Hydrangea-Z)).
+Dr. Hydrangea Z ([Hydrangea-Z](https://github.com/Hydrangea-Z)) authored the original
+SoEW Native port. [IxinorTyan](https://github.com/IxinorTyan) maintains this fork and
+the Web port.
 
 Thanks to Christian Azinn for [th98port (libth03)](https://github.com/christianazinn/th98port),
 which this port uses for asset decoding and FM playback. His TH02 Practice Patch
 was the reference for the chapter start points. [ReC98](https://github.com/nmlgc/ReC98)
 was the main reference for the original gameplay code.
+[TH05 native-practice](https://github.com/Goan114/th05/tree/native-practice)
+was the reference for the stage popup layout.
 
 ## Build and test notes
 
@@ -138,12 +210,35 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   SHA-256 is `00725296486f652ba42bdbf2098254762ca80239353d04b55a27454fc8edb8a8`.
   FM does not need this file. The private Practice audio checkpoint catalog
   is not included or required; without it Practice uses exact seeking.
-- **Other languages:** the basic setup uses Japanese game data. The locale
-  tools support specific locally supplied Japanese/English inputs checked by
-  hash. Chinese story text requires a separate reviewed locale pack. None of
-  those overlays is needed for the quick start or included in this repository.
+- **English story:** choose English under Options → Language. The PC-98 text
+  records still drive dialogue events and timing. A locally staged English
+  overlay (`tools/stage_locale.py`) takes precedence.
+- **Chinese story:** run `uv run tools/import_wiki_story.py build/content` from
+  this repository, using your own extracted Japanese game data. Then choose
+  Simplified or Traditional Chinese under Options → Language. The command
+  creates a local `chinese-story-v1.pack` for Stages 1–5, Extra, and all six
+  endings. It does not change the source text or require the English overlay.
+  Without a Chinese pack the story falls back to the original text.
 - **Separate data directory:** pass `--assets "D:/path/to/content"`. Extracted
   data, personal scores, and recordings belong outside Git.
+
+The optional Chinese story uses THBWiki contributors' translations for
+[main story and endings](https://thwiki.cc/index.php?oldid=626666) and
+[Extra](https://thwiki.cc/index.php?oldid=626673) under
+[CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/).
+The importer adapts line breaks and converts Chinese variants with OpenCC.
+The generated pack is for local use and is excluded from the standalone packager.
+
+The bundled English transcript adapts English Touhou Wiki contributors'
+[regular stages](https://touhou.fandom.com/wiki/Story_of_Eastern_Wonderland:_Regular_Stages?oldid=191034),
+[Extra stage](https://touhou.fandom.com/wiki/Story_of_Eastern_Wonderland:_Extra_Stage?oldid=190875),
+[bad endings](https://touhou.fandom.com/wiki/Story_of_Eastern_Wonderland:_Bad_Ending?oldid=191636)
+and [good endings](https://touhou.fandom.com/wiki/Story_of_Eastern_Wonderland:_Good_Ending?oldid=202499)
+under [CC BY-SA](https://www.fandom.com/licensing). The transcript in
+`src/english_dialogue.inc` and `src/english_endings.inc` retains that license.
+It omits translator notes and fits the English text to the original typewriter
+rows. `tools/import_english_story.py` aligns the stage transcript to extracted
+Japanese game records.
 
 ## Running
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "practice_advanced.hpp"
 #include "menu.hpp"
 #include <algorithm>
 #include <atomic>
@@ -47,9 +48,12 @@ struct Settings {
     bool reduced=false,autofire=false,show_more_info=false,fullscreen=false,fast_autofire=true;
     HitboxMode hitboxes=HitboxMode::Off;
     Language language=Language::Japanese;
-    bool stage_intro=true;
-    static Settings from(const Menu &m){return {m.rank,m.music,m.lives,m.bombs,m.reduced,m.autofire,m.show_more_info,m.fullscreen,m.fast_autofire,m.hitboxes,m.language_preference,m.stage_intro};}
-    void apply(Menu &m)const{m.rank=rank;m.music=music;m.lives=lives;m.bombs=bombs;m.reduced=reduced;m.autofire=autofire;m.show_more_info=show_more_info;m.fullscreen=fullscreen;m.fast_autofire=fast_autofire;m.hitboxes=hitboxes;m.set_language_preference(language);m.stage_intro=stage_intro;}
+    bool stage_intro=true,smooth_background=true;
+    PracticeAdvanced practice_advanced;
+    AudioLevels audio_levels;
+    bool focus_enabled=true;
+    static Settings from(const Menu &m,PracticeAdvanced advanced={}){return {m.rank,m.music,m.lives,m.bombs,m.reduced,m.autofire,m.show_more_info,m.fullscreen,m.fast_autofire,m.hitboxes,m.language,m.stage_intro,m.smooth_background,advanced,m.audio_levels,m.focus_enabled};}
+    void apply(Menu &m)const{m.rank=rank;m.music=music==Menu::music_akyu&&!m.akyu_available?Menu::music_fm:music;m.lives=lives;m.bombs=bombs;m.reduced=reduced;m.autofire=autofire;m.show_more_info=show_more_info;m.fullscreen=fullscreen;m.fast_autofire=fast_autofire;m.hitboxes=hitboxes;m.language=language;m.stage_intro=stage_intro;m.smooth_background=smooth_background;m.audio_levels=audio_levels;m.focus_enabled=focus_enabled;}
     static constexpr const char* language_id(Language language){return localized(language,"ja","en","zh-Hans","zh-Hant");}
     static constexpr const wchar_t* wide_language_id(Language language){return localized(language,L"ja",L"en",L"zh-Hans",L"zh-Hant");}
     bool operator==(const Settings&)const=default;
@@ -117,21 +121,37 @@ struct SettingsStore {
             if(!std::filesystem::exists(path)){saved=out;return out;}
             std::ifstream f(path,std::ios::binary|std::ios::ate);if(!f)throw std::runtime_error("Cannot read settings; file protected");const auto n=f.tellg();if(n<2||n>16384)throw std::runtime_error("Invalid settings size; file protected");std::string data(static_cast<std::size_t>(n),' ');f.seekg(0);if(!f.read(data.data(),static_cast<std::streamsize>(n)))throw std::runtime_error("Cannot read settings; file protected");const auto fields=parse(data);
             const auto version=fields.find("version");if(version==fields.end()||!version->second.integer||(version->second.text!="1"&&version->second.text!="2")){writable=false;warning="Unsupported settings version; file protected";saved=out;return out;}
-            needs_migration=version->second.text=="1";
-            constexpr std::array<std::string_view,13> known={"version","rank","music","lives","bombs","reduced","autofire","show_more_info","fullscreen","fast_autofire","hitboxes","language","stage_intro"};
+            needs_migration=version->second.text=="1"||fields.contains("practice_language");
+            constexpr std::array<std::string_view,22> known={"version","rank","music","lives","bombs","reduced","autofire","show_more_info","fullscreen","fast_autofire","hitboxes","language","stage_intro","smooth_background","practice_language","practice_speed_preset","practice_speed_fps","practice_free_fps","practice_flags","music_volume","effect_volume","focus_enabled"};
             for(const auto &[key,value]:fields){(void)value;if(std::find(known.begin(),known.end(),key)==known.end()){writable=false;warning="Unknown settings field; file protected";}}
             const auto invalid=[&]{if(writable)warning="Some settings fields invalid; defaults used";};
             auto integer=[&](const char*key,int &v,int max){const auto it=fields.find(key);if(it==fields.end())return;int n=0;const auto &x=it->second;if(!x.integer){invalid();return;}std::from_chars(x.text.data(),x.text.data()+x.text.size(),n);if(n<0||n>max){invalid();return;}v=n;};
             auto boolean=[&](const char*key,bool &v){const auto it=fields.find(key);if(it==fields.end())return;if(!it->second.boolean){invalid();return;}v=it->second.text=="true";};
-            integer("rank",out.rank,3);integer("music",out.music,2);integer("lives",out.lives,4);integer("bombs",out.bombs,3);boolean("reduced",out.reduced);boolean("autofire",out.autofire);boolean("show_more_info",out.show_more_info);boolean("fullscreen",out.fullscreen);boolean("fast_autofire",out.fast_autofire);boolean("stage_intro",out.stage_intro);if(!out.autofire)out.fast_autofire=true;
+            integer("rank",out.rank,3);integer("music",out.music,Menu::music_akyu);integer("lives",out.lives,4);integer("bombs",out.bombs,3);boolean("reduced",out.reduced);boolean("autofire",out.autofire);boolean("show_more_info",out.show_more_info);boolean("fullscreen",out.fullscreen);boolean("fast_autofire",out.fast_autofire);boolean("stage_intro",out.stage_intro);if(!out.autofire)out.fast_autofire=true;
+            boolean("smooth_background",out.smooth_background);boolean("focus_enabled",out.focus_enabled);
+            const auto volume=[&](const char *key,int &value){
+                int level=value;integer(key,level,AudioLevels::maximum);
+                if(level%AudioLevels::step==0)value=level;else invalid();
+            };
+            volume("music_volume",out.audio_levels.music);volume("effect_volume",out.audio_levels.effects);
             int hitboxes=0;integer("hitboxes",hitboxes,2);out.hitboxes=static_cast<HitboxMode>(hitboxes);
-            if(const auto it=fields.find("language");it!=fields.end()){
-                const auto &value=it->second;
-                if(value.string&&value.text=="en")out.language=Language::English;
-                else if(value.string&&value.text=="zh-Hans")out.language=Language::ChineseSimplified;
-                else if(value.string&&value.text=="zh-Hant")out.language=Language::ChineseTraditional;
-                else if(!value.string||value.text!="ja")invalid();
-            }
+            const auto language=[&](const char *key)->std::optional<Language>{
+                const auto it=fields.find(key);
+                if(it==fields.end())return std::nullopt;
+                for(const auto lang:{Language::Japanese,Language::English,Language::ChineseSimplified,Language::ChineseTraditional})
+                    if(it->second.string&&it->second.text==Settings::language_id(lang))return lang;
+                invalid();return std::nullopt;
+            };
+            out.language=language("language").value_or(out.language);
+            auto &advanced=out.practice_advanced;
+            int preset=PracticeAdvanced::native_speed,fps=0,flags=0;
+            integer("practice_speed_preset",preset,PracticeAdvanced::max_preset);
+            integer("practice_speed_fps",fps,PracticeAdvanced::max_fps);
+            integer("practice_flags",flags,(1u<<(PracticeAdvanced::FastRetry+1))-1);
+            boolean("practice_free_fps",advanced.free_fps);
+            advanced.flags=std::uint8_t(flags);advanced.speed_in_fps=fps>0;
+            if(!preset)invalid();
+            advanced.speed=unsigned(fps?fps:preset?preset:PracticeAdvanced::native_speed);
         }catch(const std::exception &e){warning=e.what();writable=false;out=Settings{};}
         saved=out;return out;
     }
@@ -142,7 +162,16 @@ struct SettingsStore {
         try{
             if(!path.parent_path().empty())std::filesystem::create_directories(path.parent_path());
             static std::atomic<unsigned long long> sequence{0};temp=path;temp+=".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(sequence++);
-            const auto data=std::string("{\n  \"version\": 2,\n  \"rank\": ")+std::to_string(value.rank)+",\n  \"music\": "+std::to_string(value.music)+",\n  \"lives\": "+std::to_string(value.lives)+",\n  \"bombs\": "+std::to_string(value.bombs)+",\n  \"reduced\": "+(value.reduced?"true":"false")+",\n  \"autofire\": "+(value.autofire?"true":"false")+",\n  \"show_more_info\": "+(value.show_more_info?"true":"false")+(value.fullscreen?",\n  \"fullscreen\": true":"")+(value.stage_intro?"":",\n  \"stage_intro\": false")+(value.autofire&&!value.fast_autofire?",\n  \"fast_autofire\": false":"")+(value.hitboxes==HitboxMode::Off?std::string{}:",\n  \"hitboxes\": "+std::to_string(static_cast<int>(value.hitboxes)))+",\n  \"language\": \""+Settings::language_id(value.language)+"\"\n}\n";
+            std::string practice;
+            const auto &advanced=value.practice_advanced;
+            if(advanced.speed_in_fps||advanced.speed!=PracticeAdvanced::native_speed)
+                practice+=std::string(advanced.speed_in_fps?",\n  \"practice_speed_fps\": ":",\n  \"practice_speed_preset\": ")+std::to_string(advanced.speed);
+            if(advanced.free_fps)practice+=",\n  \"practice_free_fps\": true";
+            if(advanced.flags)practice+=",\n  \"practice_flags\": "+std::to_string(advanced.flags);
+            std::string audio;
+            if(value.audio_levels.music!=AudioLevels{}.music)audio+=",\n  \"music_volume\": "+std::to_string(value.audio_levels.music);
+            if(value.audio_levels.effects!=AudioLevels{}.effects)audio+=",\n  \"effect_volume\": "+std::to_string(value.audio_levels.effects);
+            const auto data=std::string("{\n  \"version\": 2,\n  \"rank\": ")+std::to_string(value.rank)+",\n  \"music\": "+std::to_string(value.music)+",\n  \"lives\": "+std::to_string(value.lives)+",\n  \"bombs\": "+std::to_string(value.bombs)+",\n  \"reduced\": "+(value.reduced?"true":"false")+",\n  \"autofire\": "+(value.autofire?"true":"false")+",\n  \"show_more_info\": "+(value.show_more_info?"true":"false")+(value.fullscreen?",\n  \"fullscreen\": true":"")+(value.stage_intro?"":",\n  \"stage_intro\": false")+(value.smooth_background?"":",\n  \"smooth_background\": false")+(value.autofire&&!value.fast_autofire?",\n  \"fast_autofire\": false":"")+(value.hitboxes==HitboxMode::Off?std::string{}:",\n  \"hitboxes\": "+std::to_string(static_cast<int>(value.hitboxes)))+",\n  \"language\": \""+Settings::language_id(value.language)+"\""+(value.focus_enabled?"":",\n  \"focus_enabled\": false")+audio+practice+"\n}\n";
 #ifdef _WIN32
             const auto file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create temporary settings");
             DWORD written=0;const bool flushed=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);const bool closed=CloseHandle(file)!=0;if(!flushed||!closed)throw std::runtime_error("Cannot flush settings");

@@ -54,6 +54,89 @@ static void projectile_sampling(){
     f.begin(HitboxMode::All,10,0);CHECK(!laser.update(10,209,70,false,{},&f)&&count(f,CollisionSource::Laser)==0);
 }
 
+static void original_projectile_window(){
+    // Independent oracle from the ordinary-bullet comparisons in the TH02
+    // PC-98 executable (routine offsets 11BB–1213). Include both rejected
+    // edges, the opposite VRAM page, and fractional post-update positions.
+    constexpr CollisionPoint player{208,336};
+    BulletCore bullets;
+    auto &shot=bullets.bullets[0];
+    for(const bool pellet:{false,true})for(const unsigned page:{0u,1u})
+        for(int y=2;y<=26;++y)for(int x=-5;x<=21;++x){
+            const bool expected=pellet?x>=7&&x<17&&y>=12&&y<=22:x>=-3&&x<19&&y>=4&&y<=24;
+            shot.flag=1;
+            shot.kind=pellet?EnemyBulletRequest::Pellet:EnemyBulletRequest::Bullet16;
+            shot.velocity={3,-5};
+            shot.position[page]={std::uint16_t((player.x+x)*16+12),std::uint16_t((player.y+y)*16+5)};
+            CHECK(bullets.update(page,player.x,player.y)==expected);
+            CHECK(shot.flag==(expected?2u:1u));
+        }
+}
+
+static void vertical_projectile_contact(){
+    constexpr CollisionPoint player{208,336};
+    constexpr int player_center_y=player.y+24;
+    for(bool pellet:{false,true})for(int dy:{1,-1}){
+        const int center_offset=pellet?4:8;
+        const int first_hit=dy>0?(pellet?-8:-12):(pellet?2:8);
+        BulletCore bullets;
+        auto &shot=bullets.bullets[0];
+        shot.flag=1;
+        shot.kind=pellet?EnemyBulletRequest::Pellet:EnemyBulletRequest::Bullet16;
+        shot.position[0]={std::uint16_t((player.x+player_projectile_offset.x-center_offset)*16),
+                          std::uint16_t((player_center_y+first_hit-center_offset-2*dy)*16)};
+        shot.velocity={0,dy*16};
+        CHECK(!bullets.update(0,player.x,player.y)&&shot.flag==1);
+        CHECK(bullets.update(0,player.x,player.y)&&shot.flag==2);
+        CHECK(BulletCore::pixel(shot.position[0][1])+center_offset==player_center_y+first_hit);
+    }
+}
+
+static void focus_projectile_presentation(const std::filesystem::path &assets){
+    constexpr CollisionPoint player{208,336};
+    constexpr int cx=player.x+16,player_center_y=player.y+24,marker_y=player.y+21;
+    constexpr int offset=bullet_center_offset(true);
+    constexpr std::uint32_t pellet_color=0xfffdfb;
+    std::vector<std::uint32_t> pixels(640*400),without(pixels.size());
+    const auto at=[](int x,int y){return y*640+x;};
+    for(const int speed:{2,6}){
+        auto scene=EncounterScene::load(assets,0,0,1,2,3);
+        scene.survival_enabled=true;
+        scene.script.formations.clear();scene.script.declared_formations=0;
+        scene.background.palette[15]={255,253,251};
+        auto &pellet=scene.bullet_core.bullets[0];
+        constexpr int first_hit=player_center_y-8;
+        const int last_visible=first_hit-speed,old=last_visible-speed;
+        pellet.flag=1;pellet.velocity={0,speed*16};
+        pellet.position.fill({std::uint16_t((cx-offset)*16),std::uint16_t((old-offset)*16)});
+        MotionFrame previous;scene.capture_motion(previous);
+        scene.tick(Focus);
+        CHECK(!scene.life.hit&&pellet.flag==1&&!scene.collision_snapshot());
+        for(const unsigned phase:{0u,128u,256u}){
+            scene.render(pixels,true,true,phase,&previous);
+            CHECK(pixels[at(cx,marker_y)]==0xffffff&&pixels[at(cx,player_center_y)]!=0xffffff);
+            CHECK(pixels[at(cx,last_visible)]==pellet_color);
+            pellet.flag=0;scene.render(without,true,true,phase,&previous);pellet.flag=1;
+            CHECK(without[at(cx,last_visible)]!=pellet_color);
+            // The whole visible pellet, not just the center, is on the sampled frame.
+            for(int y=old-offset-1;y<last_visible+offset+1;++y)
+                for(int x=cx-offset-1;x<cx+offset+1;++x)
+                    if(y<last_visible-offset||y>=last_visible+offset||x<cx-offset||x>=cx+offset)
+                        CHECK(pixels[at(x,y)]==without[at(x,y)]);
+        }
+        scene.capture_motion(previous);
+        scene.tick(Focus);
+        CHECK(scene.life.hit&&pellet.flag==2);
+        CHECK(BulletCore::pixel(pellet.position[scene.rendered_page][1])+offset==first_hit);
+        scene.render(pixels,true,true,0,&previous);
+        CHECK(pixels[at(cx,first_hit)]!=pellet_color); // Original removal precedes rendering, even with Shift.
+        scene.tick(Focus);
+        CHECK(scene.life.stage_misses==1&&pellet.flag==0);
+        scene.render(pixels);
+        CHECK(pixels[at(cx,first_hit)]!=pellet_color); // No extra live or rendered frame.
+    }
+}
+
 static void boss_sampling(){
     CollisionFrame f;
     MeiraCore meira;MeiraCore::Hooks mh;mh.collision_display=&f;
@@ -391,7 +474,8 @@ static void v2_playback(const std::filesystem::path &assets,const std::filesyste
 
 int main(int argc,char **argv){
     CHECK(argc>=2&&argc<=4);
-    projectile_sampling();boss_sampling();render_bounds();scene_lifetime(argv[1]);player_reference_lifetime(argv[1]);
+    projectile_sampling();original_projectile_window();vertical_projectile_contact();focus_projectile_presentation(argv[1]);
+    boss_sampling();render_bounds();scene_lifetime(argv[1]);player_reference_lifetime(argv[1]);
     marisa_practice_overlay(argv[1]);marisa_contact_edges(argv[1]);
     if(argc==3){CHECK(std::string_view(argv[2])=="--timing");dense_pool_timings();}
     if(argc==4){CHECK(std::string_view(argv[2])=="--replay");v2_playback(argv[1],argv[3]);}

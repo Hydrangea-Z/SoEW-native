@@ -92,6 +92,7 @@ private:
         const auto count=s.background.map.size();
         if(count<3||count>320||progress>2*(8*count-24))throw std::runtime_error("Practice scroll progress outside map");
         if(!progress)return; // Chapter 1 uses the ordinary fresh-stage initializer.
+        s.seek_practice_ambient(progress);
         auto &scroll=s.runtime.scroll;
         scroll=StageScroll(recipe_.stage);
         scroll.progress=progress;scroll.top_row=23+(progress+1)/2;
@@ -303,7 +304,7 @@ public:
                 // handoff remains intact, without the original dialogue score grant.
                 MimaCore::Hooks hooks;hooks.random8=[&]{return unsigned(s.runtime.random.next8());};
                 if(!s.mima.resolve_form1(hooks,0).enter_form2)throw std::runtime_error("Mima practice form handoff failed");
-                s.shots.slots={};s.mima_tone=100;s.mima_draws.clear();s.dialogue_snapshot.clear();
+                s.clear_shots();s.mima_tone=100;s.mima_draws.clear();s.dialogue_snapshot.clear();
                 return;
             }
             s.tick(input,group_key,dialogue_fast_forward);

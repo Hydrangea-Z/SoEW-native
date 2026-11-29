@@ -1,8 +1,70 @@
 #include "encounter_scene.hpp"
+#include "shot_input.hpp"
 #include <iostream>
-unsigned checks=0;void check(bool b){++checks;if(!b)throw std::runtime_error("Visible encounter contract failed: check " + std::to_string(checks));}
+#include <source_location>
+unsigned checks=0;void check(bool b,std::source_location at=std::source_location::current()){++checks;if(!b)throw std::runtime_error("Visible encounter contract failed: check " + std::to_string(checks)+" at line "+std::to_string(at.line()));}
 int wmain(int argc,wchar_t**argv){try{
  if(argc!=2)throw std::runtime_error("Usage: encounter-tests <assets>");std::vector<std::uint32_t> pixels(640*400);
+ {
+  soew::StageAmbient ambient(2);
+  unsigned previous=100;
+  for(unsigned age=1;age<=200;++age){
+   ambient.tick(false,false);
+   const auto tone=ambient.opening_tone(false);
+   check(ambient.opening_tone(true)==100&&tone>=100&&tone<=126);
+   if(age<=168||age>=180)check(tone==100);
+   if(age==171)check(tone==126);
+   check(age<=171?tone>=previous:tone<=previous);
+   previous=tone;
+  }
+ }
+ for(auto mode:{soew::ShotInputMode::Autofire12Hz,soew::ShotInputMode::Fast}){
+  auto manual=soew::EncounterScene::load(argv[1],0,0,1,2,3);
+  manual.combat_enabled=true;
+  auto autofire=manual;
+  autofire.sound.shot_cadence.set_autofire(true);
+  std::vector<unsigned> manual_cues,autofire_cues,expected_manual,expected_autofire;
+  unsigned frame=0,volleys=0;
+  manual.sound_output=[&](unsigned id){if(id==1)manual_cues.push_back(frame);};
+  autofire.sound_output=[&](unsigned id){if(id==1)autofire_cues.push_back(frame);};
+  soew::ShotInput input;input.event(true,mode);
+  for(;frame<50;++frame){
+   const auto fired=manual.shots.fired,requests=manual.shots.sound_requests;
+   const auto keys=input.tick(mode)?soew::Shot:0;
+   manual.tick(keys);autofire.tick(keys);
+   check(autofire.shots.fired==manual.shots.fired&&autofire.shots.sound_requests==manual.shots.sound_requests);
+   if(manual.shots.sound_requests!=requests)expected_manual.push_back(frame+1);
+   if(manual.shots.fired!=fired&&volleys++%3==0)expected_autofire.push_back(frame+1);
+  }
+  manual.tick(0);autofire.tick(0); // Dispatch the last tick's queued sound.
+  check(volleys>=7&&autofire_cues==expected_autofire&&manual_cues==expected_manual&&autofire_cues.size()<manual_cues.size());
+ }
+ for(bool reduced:{false,true}){
+  auto s=soew::EncounterScene::load(argv[1],2,0,1,2,3);
+  s.reduced_effects=reduced;
+  std::vector<unsigned> sounds;s.sound_output=[&](unsigned id){sounds.push_back(id);};
+  for(unsigned i=0;i<167;++i)s.tick(0);
+  check(s.presentation_slowdown()==1&&std::ranges::count(sounds,14)==0);
+  s.tick(0);check(s.presentation_slowdown()==1);
+  s.tick(0);check(s.presentation_slowdown()==3&&std::ranges::count(sounds,14)==1);
+  s.render(pixels);
+  if(!reduced){
+   auto sharp=pixels; s.reduced_effects=true;s.render(sharp);s.reduced_effects=false;
+   check(pixels[16*640+32]!=sharp[16*640+32]);
+  }
+  while(s.ticks<200)s.tick(0);
+  check(s.presentation_slowdown()==1&&std::ranges::count(sounds,14)==1);
+ }
+ for(int stage:{0,1}){
+  auto s=soew::EncounterScene::load(argv[1],stage,0,1,2,3);
+  if(stage==0){s.bind_rika_battle({0,0,0,0,0,0});s.rika.dying=true;}
+  else{s.bind_meira_battle();s.meira.dying=true;}
+  std::vector<std::pair<std::uint64_t,unsigned>> cues;
+  s.sound_output=[&](unsigned id){if(id==18||id==14)cues.emplace_back(s.ticks,id);};
+  for(unsigned i=0;i<70;++i)s.tick(0);
+  using Cues=decltype(cues);
+  check(cues==(stage==0?Cues{{1,18},{32,14}}:Cues{{2,18},{26,18},{33,14},{57,14}}));
+ }
  for(int stage=0;stage<6;++stage){auto scene=soew::EncounterScene::load(argv[1],stage,0,1,2,3);auto repeat=scene;check(scene.bank.next>=128);scene.render(pixels);for(unsigned i=0;i<10000&&!scene.runtime.blocked&&!scene.runtime.scroll.done;++i){scene.tick(0);repeat.tick(0);check(scene.runtime.random.cursor==repeat.runtime.random.cursor&&scene.runtime.spawns==repeat.runtime.spawns&&scene.ticks==repeat.ticks);if(i%16==0){scene.render(pixels);check(pixels[0]==0&&pixels[639]==0);}}
   scene.render(pixels);check(scene.runtime.spawns>0);if(stage==3){
       check(scene.runtime.blocked&&scene.runtime.blocked->result.reason=="declared formation row unavailable");
@@ -35,25 +97,23 @@ int wmain(int argc,wchar_t**argv){try{
   s.background.tiles.at(0)[0]=8;
   check(s.background.stage4_overlay_color(5,0,0)==13);
   check(s.background.stage4_overlay_color(5,1,0)==5);
-  for(unsigned n=0;n<206;++n){
-   s.tick(0);
-   if(n!=0&&n!=125&&n!=205)continue;
+  for(unsigned scroll:{2u,144u,412u}){
+   s.scroll.display_pixels=scroll;
    s.rendered_page=0;s.reduced_effects=true;s.render(off);
    s.reduced_effects=false;s.render(normal);
    unsigned changes=0;
    for(unsigned y=0;y<400;++y)for(unsigned x=0;x<640;++x)if(normal[y*640+x]!=off[y*640+x]){
-    if(x<176||x>=272||y<152||y>=248)throw std::runtime_error("Stage 4 overlay outside its original rectangle");
+    if(x<176||x>=272||y<154||y>=250)throw std::runtime_error("Stage 4 overlay outside its original rectangle");
     ++changes;
    }
-   if(!changes)throw std::runtime_error("No Stage 4 overlay pixels at tick " + std::to_string(n));
-   // Compare page 1 with page 1: moving actors may have different positions
-   // on the two pages even when the terrain effect is off.
-   s.rendered_page=1;s.reduced_effects=true;s.render(off);
-   s.reduced_effects=false;s.render(normal);check(normal==off);
+   if(!changes)throw std::runtime_error("No Stage 4 overlay pixels at scroll " + std::to_string(scroll));
+   // The visible interval uses the unmodified palette color on both pages.
+   check(normal[154*640+176]==0x080000);
+   s.rendered_page=1;s.render(off);check(normal==off);
    s.rendered_page=0;s.reduced_effects=true;s.render(off);
    s.reduced_effects=false;s.runtime.scroll.done=true;s.render(normal);check(normal==off);s.runtime.scroll.done=false;
   }
-  check(!soew::EncounterScene::stage4_overlay_enabled(2,0,false,false));
+  check(!soew::EncounterScene::stage4_overlay_enabled(2,false,false));
   check(soew::StageBackground::stage4_overlay_index(95,95)==85);
  }
  // Isolate the two midboss4 reward paths from ordinary enemy scoring.
@@ -88,6 +148,6 @@ int wmain(int argc,wchar_t**argv){try{
  for(unsigned type=0;type<3;++type)for(unsigned level=0;level<10;++level){auto scene=soew::EncounterScene::load(argv[1],0,int(type),1,2,3);scene.combat_enabled=scene.survival_enabled=true;scene.enable_effects();scene.pickup_enabled=true;constexpr unsigned power[]={1,4,8,16,24,32,40,52,64,80};scene.pickups.power=power[level];for(unsigned f=0;f<180;++f){scene.tick(soew::Shot);if(f%8==0)scene.render(pixels);}check(scene.shots.fired>0&&!scene.weapon_blocked);scene.render(pixels);}
  // Ordinary enemy hit feedback4 and lethal feedback3 are requested after
  // current frame's sound dispatch, then dispatched at next game boundary.
- for(unsigned hp:{1u,100u,65534u}){auto s=soew::EncounterScene::load(argv[1],0,0,1,2,3);s.combat_enabled=true;s.script.enemies[0].raw[22]=std::uint8_t(hp);s.script.enemies[0].raw[23]=std::uint8_t(hp>>8);s.script.enemies[0].raw[24]=1;s.script.paths[s.script.enemies[0].path_slot].bytes={0,255};s.runtime.dispatch.cursor=1;auto &e=s.runtime.enemies.slots[0];e.raw[0xe]=1;e.word(0xc,0);e.word(4,208);e.word(6,100);s.runtime.enemies.high_water=1;auto &p=s.shots.slots[0];p.flag=1;p.type=0;p.pattern=52;p.position[1]={std::uint16_t(208*16),std::uint16_t(100*16)};unsigned last=255;s.sound_output=[&](unsigned id){last=id;};s.tick(0);check(s.sound.current==(hp==1?3u:4u));check(last==255);s.tick(0);check(last==(hp==1?3u:4u));}
+ for(unsigned hp:{1u,100u,65534u}){auto s=soew::EncounterScene::load(argv[1],0,0,1,2,3);s.combat_enabled=true;s.enable_effects();s.script.enemies[0].raw[22]=std::uint8_t(hp);s.script.enemies[0].raw[23]=std::uint8_t(hp>>8);s.script.enemies[0].raw[24]=1;s.script.paths[s.script.enemies[0].path_slot].bytes={0,255};s.runtime.dispatch.cursor=1;auto &e=s.runtime.enemies.slots[0];e.raw[0xe]=1;e.word(0xc,0);e.word(4,208);e.word(6,100);s.runtime.enemies.high_water=1;auto &p=s.shots.slots[0];p.flag=1;p.type=0;p.pattern=52;p.position[1]={std::uint16_t(208*16),std::uint16_t(100*16)};unsigned last=255;s.sound_output=[&](unsigned id){last=id;};s.tick(0);check(s.sound.current==(hp==1?3u:4u));check(last==255);check(s.sparks.slots[0].flag==1&&s.sparks.slots[0].shot_hit);s.tick(0);check(last==(hp==1?3u:4u));}
  std::cout<<"encounter_scene_checks="<<checks<<" failures=0\n";return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

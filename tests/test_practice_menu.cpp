@@ -1,4 +1,7 @@
 #include "practice_targets.hpp"
+#include "practice_panel.hpp"
+#include "practice_assist.hpp"
+#include "practice_tools_panel.hpp"
 #include "stage3_practice_evidence.hpp"
 #include "practice_music.hpp"
 #include <iostream>
@@ -106,7 +109,6 @@ void test_model(){
     m.capabilities=caps;m.spec=defaults;m.spec.section=PracticeSection::StageStart;
     tap(m,PracticeMenu::left);check(m.spec.section==PracticeSection::Chapter&&m.spec.chapter_id==7&&m.row_count()==17&&m.row(2)==Row::Chapter);
     m.selected=2;tap(m,PracticeMenu::right);check(m.spec.chapter_id==42);tap(m,PracticeMenu::right);check(m.spec.chapter_id==7);
-    for(int i=0;i<m.row_count();++i){m.selected=i;check(m.visible_row_count()<=12&&m.first_visible_row()<=i&&i<m.first_visible_row()+m.visible_row_count());}
     m.capabilities.chapters[0].clear();m.selected=0;tap(m,PracticeMenu::left);check(m.spec.stage==0&&m.spec.section!=PracticeSection::Chapter&&m.spec.chapter_id==-1&&m.row_count()==16);
     m.spec=defaults;m.selected=row_index(m,Row::Phase);m.spec.dialogue=PracticeDialogue::Show;
     tap(m,PracticeMenu::right);check(m.spec.boss_phase==1&&m.spec.dialogue==PracticeDialogue::Skip);
@@ -161,32 +163,269 @@ void test_model(){
         }
     }
 }
-void test_font(){
+void test_panel(){
     using namespace soew;
-    th03::assets::BfntSheet font{};
-    font.header.first_code=0;font.header.last_code=255;
-    for(int i=0;i<256;++i){
-        th03::assets::MonochromeBitmap1 glyph{};glyph.bits.resize(32);glyph.bits[0]=0x80;
-        font.glyphs.push_back({static_cast<std::uint8_t>(i),std::move(glyph)});
-    }
-    PracticeMenu menu;menu.capabilities=practice_capabilities();
-    const auto title_x=[](Language lang){return 320-menu_text_width(text::practice_start(lang))/2;};
-    check(title_x(Language::English)==208&&title_x(Language::Japanese)==288);
+    using M=PracticeMenu;using P=PracticePanel::Page;using F=PracticePanel::Field;using A=M::Action;
+    M menu;menu.capabilities=practice_capabilities();menu.spec.rank=2;
+    Menu native;
+    PracticePanel panel;
+    const auto tap=[&](unsigned key){panel.update(menu,0);return panel.update(menu,key);};
+    const auto native_tap=[&](unsigned key){native.update(0);return native.update(key);};
+    const auto has=[&](F field){const auto fields=panel.fields(menu);return std::find(fields.begin(),fields.end(),field)!=fields.end();};
+    const auto initial=menu.spec;
+    native_tap(Menu::confirm);native_tap(Menu::confirm);
+    check(native.shot_screen&&native.shot_confirmed&&!panel.open_from_shot(menu,native));
+    native_tap(Menu::cancel);native.selected=Menu::practice_entry;
+    check(native_tap(Menu::confirm)==Menu::practice_entry);
+    native.begin_practice_shot_select(initial.shot);
+    check(native.practice_shot_select()&&!native.extra_mode&&native.shot==initial.shot&&!panel.open_from_shot(menu,native));
+    native_tap(Menu::right);check(native.shot==2&&menu.spec==initial);
+    native_tap(Menu::confirm);
+    check(panel.open_from_shot(menu,native)&&panel.page==P::Stages&&panel.shot==2&&menu.spec==initial);
+    check(!native.shot_screen&&!native.shot_confirmed&&panel.update(menu,M::confirm)==A::None&&panel.page==P::Stages);
+    tap(M::up);tap(M::up);check(panel.stage_cursor==practice_extra_stage&&menu.spec==initial);
+    check(tap(M::cancel)==A::Back&&menu.spec==initial);
+    native.begin_practice_shot_select(panel.shot);
+    native_tap(Menu::cancel);
+    check(!native.shot_screen&&native.selected==Menu::practice_entry);
+    native.begin_practice_shot_select(panel.shot);native_tap(Menu::confirm);check(panel.open_from_shot(menu,native));
+    tap(M::up);tap(M::up);tap(M::confirm);
+    check(panel.page==P::Setup&&panel.focused(F::Start)&&menu.spec.shot==2&&menu.spec.stage==practice_extra_stage&&menu.spec.rank==4&&!has(F::Rank));
+    check(has(F::Power)&&has(F::Lives)&&has(F::Bombs)&&has(F::SeedMode)&&has(F::Seed));
+    tap(M::cancel);tap(M::up);tap(M::confirm);
+    check(panel.page==P::Setup&&menu.spec.stage==4&&menu.spec.rank==2&&has(F::Rank)&&has(F::Phase)&&!has(F::Chapter));
+    tap(M::down);check(panel.focused(F::Section));
+    tap(M::right);tap(M::right);check(menu.spec.section==PracticeSection::Chapter&&has(F::Chapter)&&!has(F::Phase));
+    tap(M::down);check(panel.focused(F::Chapter));
+    const int first=menu.spec.chapter_id;
+    tap(M::right);check(menu.spec.chapter_id!=first);
+    tap(M::up);tap(M::left);tap(M::left);tap(M::down);check(panel.focused(F::Phase));
+    tap(M::right);check(menu.spec.boss_phase==1);
+    tap(M::down);tap(M::down);
+    check(panel.page==P::Setup&&panel.focused(F::Power)&&!has(F::Dialogue));
+    check(tap(M::confirm)==A::EditNumber&&menu.number_editing());
+    check(menu.number_paste("42"));tap(M::confirm);
+    check(menu.spec.power==42&&!menu.number_editing()&&panel.focused(F::Power));
+    for(int i=0;i<5;++i)tap(M::down);
+    check(panel.focused(F::SeedMode)&&has(F::Seed)&&has(F::NewSeed));
+    const auto visible=panel.fields(menu);
+    const int seed_y=PracticePanel::setup_y+int(std::find(visible.begin(),visible.end(),F::Seed)-visible.begin())*PracticePanel::setup_pitch+5;
+    check(panel.point(menu,{250,seed_y})==M::confirm&&panel.focused(F::Seed));
+    check(tap(M::confirm)==A::EditNumber&&menu.number_paste(L"４２９４９６７２９５"));
+    tap(M::confirm);check(menu.spec.seed==4294967295u);
+    tap(M::up);
+    tap(M::confirm);check(menu.spec.seed_mode==PracticeSeedMode::Random&&!has(F::Seed)&&!has(F::NewSeed));
+    tap(M::down);check(panel.page==P::Setup&&panel.focused(F::Start));
+    const auto recipe=menu.spec;
+    check(tap(M::confirm)==A::Start&&menu.spec==recipe);
+}
+void test_panel_layout(){
+    using namespace soew;
+    using P=PracticePanel::Page;
+    PracticeMenu menu;menu.capabilities=practice_capabilities();PracticePanel panel;
     std::vector<std::uint32_t> pixels(640*400);
-    for(const auto lang:{Language::English,Language::Japanese}){
-        bool title_fallback=false,first_value_fallback=false;
-        draw_practice_menu(pixels,menu,lang,[&](std::wstring_view label,int x,int y,std::uint32_t color){
-            check(x>=0&&x+menu_text_width(label)<=640);
-            draw_menu_text(pixels,font,label,x,y,color,[&](std::wstring_view run,int left,int top,std::uint32_t){
-                if(top==16)title_fallback=run==L"練習開始"&&left==title_x(lang);
-                if(top==50&&left>=352)first_value_fallback=true;
+    for(const auto lang:{Language::English,Language::Japanese,Language::ChineseSimplified,Language::ChineseTraditional}){
+        for(const auto page:{P::Stages,P::Setup}){
+            std::fill(pixels.begin(),pixels.end(),0xdec0a6);
+            panel.open(menu,page);
+            using F=PracticePanel::Field;
+            const bool stages=page==P::Stages;
+            const int left=stages?280:232,top=stages?140:44,bottom=stages?316:352;
+            constexpr std::uint32_t selected=0xff88ff,unselected=0xaaaaaa;
+            int stage_rows=0,setup_rows=0,boxes=0;
+            const auto fields=panel.fields(menu);
+            draw_practice_panel(pixels,panel,menu,lang,false,selected,unselected,
+                [&](int l,int t,int r,int b,std::uint32_t color){
+                    ++boxes;check(l==left&&t==top&&r==592&&b==bottom&&color==selected);
+                },[&](std::wstring_view label,int x,int y,int r,int h,std::uint32_t color,PracticeText style,bool){
+                check(!label.empty()&&x>=left+16&&x<r&&r<592&&y>top&&y+h<bottom);
+                if(page==P::Stages){
+                    check(style==PracticeText::Stage&&x==296&&y==160+24*stage_rows&&h==16);
+                    check(label==practice_stage_name(lang,stage_rows));
+                    check(color==(stage_rows==menu.spec.stage?selected:unselected));
+                    ++stage_rows;
+                }else if(x==248&&style==PracticeText::Body){
+                    check(y==80+19*setup_rows&&label==practice_panel_labels[unsigned(fields[setup_rows])](lang));
+                    check(color==(fields[setup_rows]==F::Start?selected:unselected));
+                    ++setup_rows;
+                }
             });
-        });
-        check(title_fallback==(lang==Language::Japanese)&&!first_value_fallback);
-        check(pixels[50*640+352]==0xff172b43u&&pixels[50*640+353]==0xffd6eaffu);
-        if(lang==Language::English)check(pixels[16*640+title_x(lang)]==0xff18304cu);
+            check(boxes==1&&stage_rows==(stages?practice_stage_count:0)&&setup_rows==(stages?0:int(fields.size())));
+            check(pixels[top*640+left-1]==0x6f6053u&&pixels[(bottom+9)*640+500]==0x6f6053u);
+        }
     }
-    check(menu_gaiji_code(L'm')==glyph_code('M')&&menu_gaiji_code(L'日')<0);
+}
+void test_floating_panels(){
+    using namespace soew;
+    using P=PracticePanel;
+    using M=PracticeMenu;
+    using L=Language;
+    M menu;menu.capabilities=practice_capabilities();
+    P panel;panel.open(menu);
+    PracticeDrag drag;
+    const PracticePoint grab{316,152};
+    check(panel.in_header(grab)&&!panel.in_header({316,160}));
+    drag.begin(panel.window,panel.base(),grab,P::shadow);
+    drag.move({116,52});
+    const auto moved=panel.window.bounds(panel.base());
+    check(moved.left==80&&moved.top==40&&moved.right==392&&moved.bottom==216);
+    check(panel.in_header({116,52})&&!panel.in_header(grab));
+    drag.end();check(!drag.window);
+    check(!panel.point(menu,{296,284}));
+    const auto picked=panel.point(menu,{96,111});
+    check(picked==M::confirm&&panel.stage_cursor==2);
+    panel.update(menu,0);panel.update(menu,picked);
+    check(panel.page==P::Page::Setup&&menu.spec.stage==2);
+    const auto setup=panel.window.bounds(panel.base());
+    check(setup.left==32&&setup.top==0);
+    const auto start=PracticePoint{setup.left+16,setup.top+P::setup_y-P::setup_box.top+
+        (int(P::fields(menu).size())-1)*P::setup_pitch};
+    const auto begin=panel.point(menu,start);panel.update(menu,0);
+    check(begin==M::confirm&&panel.update(menu,begin)==M::Action::Start);
+    const auto fields=P::fields(menu);
+    const int power_y=P::setup_y+panel.window.offset.y+
+        int(std::find(fields.begin(),fields.end(),P::Field::Power)-fields.begin())*P::setup_pitch;
+    check(!panel.point(menu,{setup.left+16,power_y})&&panel.focused(P::Field::Power));
+    const auto edit=panel.point(menu,{setup.right-24,power_y});panel.update(menu,0);
+    check(edit==M::confirm&&panel.update(menu,edit)==M::Action::EditNumber&&menu.number_editing());
+    const auto power_track=P::slider(P::Field::Power);
+    check(!panel.point(menu,start)&&panel.focused(P::Field::Power));
+    check(!panel.begin_slider(menu,{power_track.left+panel.window.offset.x,power_y}));menu.number_cancel();
+    for(const auto field:{P::Field::Power,P::Field::Lives,P::Field::Bombs,P::Field::RespawnBombs,P::Field::DynamicRank}){
+        const auto row=P::recipe_row(field);
+        const auto range=*menu.slider_value(row);
+        const auto track=P::slider(field);
+        const int y=P::setup_y+panel.window.offset.y+int(std::find(fields.begin(),fields.end(),field)-fields.begin())*P::setup_pitch;
+        check(panel.begin_slider(menu,{track.left+panel.window.offset.x,y})&&panel.focused(field));
+        check(menu.slider_value(row)->value==range.minimum&&!menu.number_editing());
+        panel.move_slider(menu,{1000,y+1000});check(menu.slider_value(row)->value==range.maximum);
+        panel.move_slider(menu,{-1000,y-1000});check(menu.slider_value(row)->value==range.minimum);
+        const int mid=(range.minimum+range.maximum)/2;
+        panel.move_slider(menu,{track.position(mid,range.minimum,range.maximum)+panel.window.offset.x,y});
+        check(menu.slider_value(row)->value==mid&&panel.end_slider(menu)==(range.value!=mid));
+        check(!panel.end_slider(menu));
+    }
+    menu.spec.rank=0;
+    check(menu.slider_value(M::Row::DynamicRank)->maximum==4);
+    const int rank_y=P::setup_y+panel.window.offset.y+int(std::find(fields.begin(),fields.end(),P::Field::DynamicRank)-fields.begin())*P::setup_pitch;
+    check(panel.begin_slider(menu,{P::slider(P::Field::DynamicRank).right+panel.window.offset.x,rank_y}));
+    check(menu.spec.dynamic_rank==4&&panel.end_slider(menu));
+
+    drag.begin(panel.window,panel.base(),{setup.left+16,setup.top+14},P::shadow);
+    drag.move({2000,2000});drag.end();
+    const auto edge=panel.window.bounds(panel.base());
+    check(edge.right+P::shadow==640&&edge.bottom+P::shadow==400);
+    std::vector<std::uint32_t> pixels(640*400,0);
+    constexpr std::uint32_t active=0xff88ff;
+    int boxes=0,labels=0;
+    draw_practice_panel(pixels,panel,menu,L::ChineseTraditional,false,active,0xaaaaaa,
+        [&](int l,int t,int r,int b,std::uint32_t){++boxes;check(l==edge.left&&t==edge.top&&r==edge.right&&b==edge.bottom);},
+        [&](std::wstring_view label,int x,int y,int r,int h,std::uint32_t,PracticeText style,bool){
+            check(x>=edge.left&&y>=edge.top&&r<=edge.right&&y+h<=edge.bottom);
+            if(style==PracticeText::Stage){++labels;check(label==L"第3關");}
+        });
+    check(boxes==1&&labels==1);
+    check(practice_stage_name(L::Japanese,0)==L"ステージ 1"&&practice_stage_name(L::ChineseSimplified,0)==L"第1关"&&practice_stage_name(L::English,5)==L"EXTRA");
+
+    const PracticeBounds view{0,50,800,550};
+    check(!practice_pointer(view,{400,49},false)&&!practice_pointer(view,{800,300},false));
+    const auto center=practice_pointer(view,{400,300},false),outside=practice_pointer(view,{1000,-50},true);
+    check(center&&center->x==320&&center->y==200&&outside&&outside->x==800&&outside->y==-80);
+    const auto crt=practice_pointer({125,0,925,600},{525,300},false);
+    check(crt&&crt->x==320&&crt->y==200);
+
+    PracticeAssist assist;using A=PracticeAssist;
+    drag.begin(assist.window,A::base,{50,18});drag.move({90,108});drag.end();
+    check(assist.in_header({90,108})&&assist.row_at({90,108})<0);
+    const int assist_row=assist.row_at({90,A::top+90+6*A::pitch});
+    check(assist_row==6&&assist.row_at({50,18})<0);
+    assist.toggle_row(assist_row);check(assist.enabled(PracticeTool::AutoBomb));
+
+    PracticeToolsPanel tools;using T=PracticeToolsPanel;using Mode=T::Mode;using K=T::Kind;
+    Menu native;native.language=L::English;
+    check(!tools.toggle(false,false,Mode::Setup)&&!tools.toggle(true,true,Mode::Setup));
+    check(tools.toggle(true,false,Mode::Setup)&&tools.open&&tools.focus==T::speed_row);
+    tools.navigate(-1);check(tools.focus==T::retry_row-1);
+    tools.navigate(1);check(tools.focus==T::speed_row);
+    drag.begin(tools.window,T::base,{40,16});drag.move({46,20});drag.end();
+    const int index=tools.row_at({346,130+T::pitch+4});
+    check(tools.in_header({46,20})&&index==T::first_language+2);
+    const auto row=tools.row(index);check(row.kind==K::Language&&row.index==2);
+    check(tools.apply_menu_row(native,row)&&native.language==L::ChineseSimplified);
+    const auto hitboxes=tools.row(T::first_setting);
+    const auto autofire=tools.row(T::first_setting+1);
+    check(hitboxes.kind==K::Setting&&autofire.kind==K::Setting);
+    check(tools.row_at({hitboxes.bounds.left+6,hitboxes.bounds.top+4})==T::first_setting);
+    check(tools.apply_menu_row(native,hitboxes,-1)&&native.hitboxes==HitboxMode::All);
+    check(tools.apply_menu_row(native,hitboxes)&&native.hitboxes==HitboxMode::Off);
+    check(tools.apply_menu_row(native,hitboxes)&&native.hitboxes==HitboxMode::Self);
+    check(tools.apply_menu_row(native,autofire)&&native.autofire&&!native.fast_autofire);
+    check(tools.apply_menu_row(native,autofire)&&native.autofire&&native.fast_autofire);
+    check(tools.apply_menu_row(native,autofire)&&!native.autofire);
+    check(tools.apply_menu_row(native,tools.row(T::first_language+3))&&native.language==L::ChineseTraditional);
+    check(!tools.toggle(true,true,Mode::Setup)&&tools.open);
+    check(tools.toggle(true,false,Mode::Setup)&&!tools.open);
+
+    check(tools.toggle(true,false,Mode::Live)&&tools.focus==0&&!tools.available_row(T::retry_row));
+    const auto auto_bomb=tools.row(int(PracticeTool::AutoBomb));
+    check(auto_bomb.kind==K::Tool&&auto_bomb.index==assist_row);
+    check(tools.toggle(true,false,Mode::Live)&&tools.toggle(true,false,Mode::Practice));
+    check(tools.available_row(T::retry_row)&&tools.row(T::retry_row).kind==K::Retry);
+    const auto speed=tools.row(T::speed_row).bounds;
+    check(tools.begin_slider(T::speed_row,{T::speed_track.left+6,speed.top+4})&&tools.speed_draft==1);
+    tools.move_slider({1000,500});check(tools.speed_draft==12&&tools.options.speed==4&&tools.speed_dirty());
+    check(tools.toggle(true,false,Mode::Practice)&&!tools.open&&!tools.slider_drag);
+    check(tools.options.speed==12&&tools.toggle(true,false,Mode::Practice)&&tools.speed_draft==12);
+    check(tools.begin_slider(T::speed_row,{T::speed_track.right,speed.top+4}));
+    tools.move_slider({-1000,-50});check(tools.speed_draft==1);
+    tools.slider_drag.reset();tools.apply_speed();check(!tools.speed_dirty()&&tools.options.speed==1);
+    tools.toggle_free_speed();check(tools.speed_draft==14&&tools.speed_dirty());
+    check(tools.close()&&tools.options.speed_in_fps&&tools.options.speed==14&&!tools.open&&!tools.slider_drag);
+    DisplayCadence display;
+    LockedGameClock standard, changed;
+    unsigned normal_steps=0, custom_steps=0;
+    display.reset(0);
+    for(unsigned i=0;i<56;++i){
+        check(display.consume(display.deadline()));
+        normal_steps+=standard.advance(1);
+        custom_steps+=changed.advance(1,tools.options.rate_num(),tools.options.rate_den());
+    }
+    check(display.frame==56&&normal_steps==56&&custom_steps==13);
+}
+void test_advanced(){
+    using namespace soew;
+    using A=PracticeAdvanced;
+    A options;
+    const auto buttons=Up|Shot|Bomb|Focus;
+    check(options.rate_num()==options.rate_den()&&options.filter(buttons,true)==buttons);
+    options.toggle(A::DisableBomb);options.toggle(A::DisableShot);options.toggle(A::DisableFocus);
+    check(options.filter(buttons,true)==Up&&options.filter(buttons,false)==buttons);
+    options.toggle(A::ForceFocus);
+    check(options.filter(buttons,true)==(Up|Focus)&&options.filter(Up,false)==Up);
+    check(A::preset_to_fps(4)==56&&A::fps_to_preset(56)==4);
+    for(unsigned speed=1;speed<=A::max_preset;++speed){
+        options.speed=speed;
+        LockedGameClock clock;
+        unsigned steps=0;
+        for(int i=0;i<24;++i)steps+=clock.advance(2,options.rate_num(),options.rate_den());
+        check(steps==speed*3);
+    }
+    options.speed=120;options.speed_in_fps=true;
+    LockedGameClock custom;
+    unsigned steps=0;
+    for(unsigned i=0;i<pc98_refresh_num;++i)steps+=custom.advance(1,options.rate_num(),options.rate_den());
+    check(steps==120*pc98_refresh_den);
+
+    using R=PracticeReaction;
+    R reaction;
+    reaction.begin(1000,1300);reaction.observe(2200,true);check(reaction.state==R::Early&&reaction.count==0);
+    reaction.begin(3000,1300);reaction.observe(4300,false);check(reaction.state==R::Ready);
+    reaction.observe(4450,true);check(reaction.state==R::Result&&reaction.last==150&&reaction.count==1);
+    reaction.release=true;reaction.begin(5000,2000);reaction.observe(8000,false);check(reaction.state==R::WaitHold);
+    reaction.observe(8100,true);check(reaction.state==R::Waiting&&reaction.deadline==10100);
+    reaction.observe(10500,false);check(reaction.state==R::Result&&reaction.last==400&&reaction.total==550);
+    reaction.release=false;reaction.progress=true;reaction.begin(11000,2000);reaction.observe(12500,true);
+    check(reaction.state==R::Result&&reaction.last==-500&&reaction.total==1050);
 }
 void test_store(const std::filesystem::path &root){
     using namespace soew;
@@ -264,7 +503,7 @@ int main(int argc,char **argv){
     try{
         if(argc!=2)throw std::runtime_error("Need an explicit fresh isolated test root");
         const auto root=std::filesystem::path(argv[1]);if(!root.is_absolute())throw std::runtime_error("Isolated test root must be absolute");
-        test_editor();test_model();test_font();test_store(root);
+        test_editor();test_model();test_panel();test_panel_layout();test_floating_panels();test_advanced();test_store(root);
         {const auto &a=soew::stage3_practice_evidence;check(a.size()==8);check(a[0].id==0&&a[0].progress==0);check(a[1].id==3&&a[1].progress==53&&a[1].measure==17);check(a[2].id==15&&a[2].progress==103&&a[2].measure==34);check(a[7].id==55&&a[7].progress==265&&a[7].measure==88);for(std::size_t i=1;i<a.size();++i)check(a[i-1].progress<a[i].progress);check(soew::stage3_boss_entry_ids==std::array<int,6>{0x10,0x17,0x18,0x27,0x48,0x49});check(!soew::PracticeCapabilities{}.allows(2,soew::PracticeSection::Boss));}
         {soew::PracticeSpec spec;spec.stage=2;for(const auto &anchor:soew::stage3_practice_evidence){spec.section=anchor.id==0x0f?soew::PracticeSection::Midboss:soew::PracticeSection::Chapter;spec.chapter_id=anchor.id==0x0f?-1:anchor.id;check(soew::practice_music_measure(spec)==anchor.measure);}
          spec.section=soew::PracticeSection::Chapter;spec.chapter_id=48;check(soew::practice_music_measure(spec)==0);spec.stage=1;check(soew::practice_music_measure(spec)==58);}
