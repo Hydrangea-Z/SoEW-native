@@ -26,6 +26,7 @@
 #include "locale.hpp"
 #include "sound_effects.hpp"
 #include "stage_transition.hpp"
+#include "road_weather.hpp"
 #include <map>
 namespace soew {
 // Visible original-art development slice, NOT a playable original stage.
@@ -52,6 +53,19 @@ struct EncounterScene:StageScene {
     void update_sound(){if(auto id=sound.update();id&&sound_output)sound_output(*id);}
     unsigned rendered_page=0;
     bool reduced_effects=false;
+    bool fidelity_rules=false;
+    bool rika_score_order=false, rika_score_update_pending=false;
+    bool stones_rules=false,marisa_star_rules=false,mima_orb_rules=false,mima_defeat_order=false;
+    bool mima_frame_suspended=false;
+    bool sigma_commit_clear_frame=false;
+    static constexpr bool marisa_background_star_draw(std::uint32_t stage_frame){
+        // MAIN 25015–25023: the odd-frame gate makes the subsequent
+        // reduced-effects test of the low two bits nonzero as well.
+        return (stage_frame&1u)!=0;
+    }
+    RoadWeather road_weather;
+    Stage3Backdrop stage3_backdrop;
+    MarisaBackdrop marisa_backdrop;
     static constexpr bool stage4_overlay_enabled(int id,unsigned page,bool map_end,bool reduced){
         return id==3&&page==0&&!map_end&&!reduced;
     }
@@ -113,7 +127,7 @@ struct EncounterScene:StageScene {
     void bind_marisa_battle(){
         if(stage!=3||!runtime.scroll.done||runtime.blocked||!stage4_boss_art)
             throw std::runtime_error("Invalid Marisa battle handoff");
-        marisa=MarisaCore{};marisa_enabled=true;
+        marisa=MarisaCore{};marisa_backdrop=MarisaBackdrop{};marisa_enabled=true;
         midboss4.active=midboss4.visible=false;
         for(auto &enemy:runtime.enemies.slots)if(enemy.raw[0xe]==1)enemy.raw[0xe]=2;
         death_patterns.fill(std::nullopt);
@@ -123,7 +137,7 @@ struct EncounterScene:StageScene {
     std::map<unsigned,unsigned> stones_stripe;
     void bind_stones_battle(){
         if(stage!=2||!runtime.scroll.done||stones_enabled)throw std::runtime_error("Invalid Stones test binding");
-        stones.init();stones_stripe.clear();lasers=LaserCore{};
+        stones.init();stones.stock_sweep_limit=stones_rules;stones_stripe.clear();lasers=LaserCore{};
         for(auto &enemy:runtime.enemies.slots)if(enemy.raw[0xe])enemy.raw[0xe]=2;
         stones_enabled=true;
     }
@@ -196,6 +210,7 @@ private:
 public:
     unsigned presentation_slowdown()const{
         if(sigma_enabled&&!sigma.done)return sigma.slowdown;
+        if(stage==2&&stage3_backdrop.shaking()&&battle_presentation())return 3;
         return boss_death_presentation().slowdown;
     }
     bool marisa_terminal_frame()const{
@@ -216,7 +231,8 @@ public:
         return &collision_frame_;
     }
     void render_hitboxes(std::span<std::uint32_t> pixels)const{
-        if(const auto *display=collision_snapshot())draw_collision_frame(pixels,*display,reduced_effects,-int(boss_death_presentation().shift));
+        const auto opening_shift=stage==2&&battle_presentation()?stage3_backdrop.shift(reduced_effects):0u;
+        if(const auto *display=collision_snapshot())draw_collision_frame(pixels,*display,reduced_effects,-int(boss_death_presentation().shift+opening_shift));
     }
     static EncounterScene load(const std::filesystem::path &root,int id,int shot,int selected_rank,int spare,int stock,Language language=Language::Japanese){
         EncounterScene out;out.language=language;static_cast<StageScene&>(out)=StageScene::load(root,id,shot,selected_rank,spare,stock);
@@ -286,6 +302,17 @@ public:
         auto next=load(assets_root,stage+1,player.shot,rank,life.lives,life.bombs,language);
         next.combat_enabled=combat_enabled;next.survival_enabled=survival_enabled;next.pickup_enabled=pickup_enabled;
         next.reduced_effects=reduced_effects;next.set_hitbox_mode(hitbox_mode_);
+        next.fidelity_rules=fidelity_rules;
+        next.rika_score_order=rika_score_order;next.stones_rules=stones_rules;
+        next.marisa_star_rules=marisa_star_rules;next.mima_orb_rules=mima_orb_rules;
+        next.mima_defeat_order=mima_defeat_order;
+        if(fidelity_rules){
+            // Refill the existing ring position; stage item init draws the next byte.
+            // MAIN keeps both pages of all road particles through stage setup.
+            next.runtime.random.cursor=runtime.random.cursor;
+            next.road_weather=road_weather;
+            if(stage==0)next.road_weather.leave_stage1();
+        }
         next.continues_used=continues_used;next.highest_run_score=highest_run_score;
         next.run_start_lives=run_start_lives;next.run_start_bombs=run_start_bombs;next.resident_frame=resident_frame;
         next.life.start_bombs=life.start_bombs;next.life.playperf=life.playperf;next.life.power=life.power;next.life.total_misses=life.total_misses;
@@ -341,6 +368,8 @@ public:
     void complete_mima_dialogue(){
         MimaCore::Hooks h;h.random8=[&]{return unsigned(runtime.random.next8());};
         const auto result=mima.event==MimaCore::Event::Form1Defeated?mima.resolve_form1(h,continues_used):mima.resolve_final(continues_used);
+        const bool resume_frame=mima_frame_suspended&&result.enter_form2;
+        mima_frame_suspended=false;
         if(result.ending&&practice_mode){
             practice_completed=true;
         }else if(result.ending){
@@ -350,6 +379,7 @@ public:
             stage5_result=result;
         }else if(result.enter_form2){
             mima_draws.clear();dialogue_snapshot.clear();transition.phase=StageTransition::Phase::Battle;
+            if(resume_frame)commit_mima_gameplay_frame();
         }
     }
     void force_mima_sound(unsigned id){++sound_requests;if(auto play=sound.force(id);play&&sound_output)sound_output(*play);}
@@ -369,8 +399,19 @@ public:
         }
         dialogue=load_dialogue(unsigned(stage));dialogue_art=DialogueRenderer::load(assets_root);preboss_enabled=true;
     }
+    bool can_start_preboss()const{
+        return preboss_enabled&&!preboss_started&&runtime.scroll.done&&!rika_enabled&&!meira_enabled&&
+            !runtime.blocked&&!weapon_blocked&&!(survival_enabled&&life.game_over);
+    }
+    void publish_gameplay_score(){
+        unsigned stock=life.lives,bomb_stock=life.bombs;
+        score_core.update(stock,bomb_stock);
+        life.lives=static_cast<std::uint8_t>(stock);life.bombs=static_cast<std::uint8_t>(bomb_stock);
+        lives=int(stock);bombs=int(bomb_stock);
+        if(life.game_over)score_core.commit();
+    }
     void start_preboss(){
-        if(!preboss_enabled||preboss_started||!runtime.scroll.done||rika_enabled||meira_enabled||runtime.blocked||weapon_blocked||(survival_enabled&&life.game_over))return;
+        if(!can_start_preboss())return;
         // Capture existing sprites/bullets/terrain once; blocking source dialog
         // does not advance gameplay or re-render simulation underneath the box.
         if(!preparation_only){
@@ -393,9 +434,10 @@ public:
     void enable_midboss(){if(stage!=0)throw std::runtime_error("Only stage1 midboss supported");midboss_enabled=true;}
     void enable_bombing(){bomb.init(static_cast<unsigned>(player.shot));bomb_art=BombRenderer::load(assets_root,static_cast<unsigned>(player.shot));bomb_enabled=true;}
     void enable_effects(std::uint32_t seed=1234){
-        // Reproducible development init: IRand seeds64 spark defaults BEFORE
-        // filling ring; item init then consumes one ring byte. Other original
-        // initialization users/clock seed are NOT yet modeled, no parity claim.
+        // IRand seeds 64 spark defaults before filling the ring; item init
+        // then consumes one ring byte. A fidelity Story starts with the same
+        // resident count that supplied this first-stage seed.
+        if(fidelity_rules&&stage==0)resident_frame=seed;
         IRand rng(seed);sparks.initialize(rng,false);runtime.random.fill(rng);items.initialize(runtime.random);effects_enabled=true;
     }
     void tick(std::uint16_t input,bool dialogue_group_key=false,bool dialogue_fast_forward=false){
@@ -449,7 +491,8 @@ public:
             }
             if(stage==4){
                 update_sound();const unsigned before=dialogue.current;
-                const bool complete=dialogue.tick(input!=0,dialogue_group_key,dialogue_fast_forward);
+                const bool slide_out=mima_defeat_order&&mima.event==MimaCore::Event::Form1Defeated&&!continues_used;
+                const bool complete=dialogue.tick(input!=0,dialogue_group_key,dialogue_fast_forward,slide_out);
                 if(mima.event==MimaCore::Event::FinalDefeated&&dialogue.current!=before){
                     // dialog.cpp:551–587: five flashes, with 10/30/20/20/20/20/20 VSYNC delays.
                     constexpr std::array<unsigned,4> delays={12,52,20,118};
@@ -479,8 +522,16 @@ public:
                     }else{sigma.init();sigma_enabled=true;for(auto &e:runtime.enemies.slots)e.raw[0xe]=0;death_patterns.fill(std::nullopt);}
                 }else if(dialogue.postboss)finish_postboss(dialogue_group_key);
                 else if(stage==3)bind_marisa_battle();
-                else if(stage==2)bind_stones_battle();
-                else if(stage==1)bind_meira_battle();else{bind_rika_battle(rika_handoff_context);normal_rika_handoff=true;}
+                else {
+                    if(stage==2)bind_stones_battle();
+                    else if(stage==1)bind_meira_battle();
+                    else {bind_rika_battle(rika_handoff_context);normal_rika_handoff=true;}
+                    if(rika_score_update_pending){
+                        rika_score_update_pending=false;
+                        publish_gameplay_score();
+                        while(observed_extend_sounds<score_core.sound8){++observed_extend_sounds;request_sound(8);}
+                    }
+                }
             }
             return;
         }
@@ -497,7 +548,9 @@ public:
         const auto page=runtime.page;
         auto *display=hitbox_mode_!=HitboxMode::Off&&hitbox_battle_visible()?&collision_frame_:nullptr;
         if(display)display->begin(hitbox_mode_,logic_frame,page);
-        rendered_page=page;bullet_core.begin_frame(page);
+        const bool ordered_mima=mima_enabled&&mima_defeat_order;
+        if(!ordered_mima)rendered_page=page;
+        bullet_core.begin_frame(page);
         if(midboss_enabled)midboss.begin_frame(page);
         if(midboss2_enabled)midboss2.begin_frame(page);
         if(midboss3_enabled)midboss3.begin_frame(page);
@@ -509,7 +562,12 @@ public:
         const unsigned midboss_progress=runtime.scroll.progress;
         if(stage==3)midboss4.begin_frame(page);
         const bool extra_road_frame=extra_road_enabled&&!runtime.scroll.done;
-        if(!marisa_enabled&&(midboss_enabled||midboss2_enabled||midboss3_enabled||stage==3||extra_road_frame)){runtime.prepare_frame(script,suppress_midboss_formations||midboss4.active||(extra_road_frame&&extra_midboss.active));if(runtime.blocked)return;}
+        const bool weather_frame=fidelity_rules&&(stage==0||stage==1);
+        if(!marisa_enabled&&(midboss_enabled||midboss2_enabled||midboss3_enabled||stage==3||extra_road_frame||(weather_frame&&!runtime.scroll.done))){runtime.prepare_frame(script,suppress_midboss_formations||midboss4.active||(extra_road_frame&&extra_midboss.active));if(runtime.blocked)return;}
+        // The road callback runs after formation dispatch and before the midboss
+        // trigger and input. The source keeps it bound through Rika and Meira.
+        if(weather_frame)road_weather.tick(stage,page,reduced_effects,runtime.random);
+        if(stage==2&&stage3_backdrop.tick())request_sound(14);
         if(extra_road_frame)extra_midboss.trigger(midboss_progress);
         if(stage==3)midboss4.trigger(midboss_progress);
         // Source formation dispatch precedes the trigger equality check.
@@ -566,7 +624,7 @@ public:
         combat.suppress_formations=suppress_midboss_formations;
         const auto scroll_attempt_before=runtime.scroll.attempted_pixels;
         if(!rika_enabled&&!meira_enabled&&!stones_enabled&&!marisa_enabled&&!mima_enabled&&!sigma_enabled)runtime.tick(script,player.x,player.y,&sink,combat_enabled?&combat:nullptr,extra_road_frame);
-        else {runtime.page^=1;++runtime.ticks;}
+        else if(!ordered_mima){runtime.page^=1;++runtime.ticks;}
         if(!extra_road_frame)scroll=runtime.scroll;
         encounter_observer=runtime.dispatch;observed_requests=runtime.spawns;
         if(runtime.blocked){if(tile_error)runtime.blocked->result.reason=tile_error;return;}
@@ -579,6 +637,7 @@ public:
             h.spark=[&](const auto &s){if(effects_enabled)sparks.add(s.x,s.y,s.speed,s.count,s.sprite,page);};
             h.tile=[&](int x,int vram_y,unsigned image){if(image>=background.tiles.size())throw std::runtime_error("Midboss track tile out of range");const unsigned screen_y=unsigned((vram_y-int(scroll.line)+400)%400);const unsigned virtual_row=(383-screen_y+scroll.display_pixels)/16;track_tiles[virtual_row*24+unsigned((x-32)/16)]=image;};
             midboss.update(page,scroll.line,midboss_progress,h);shots.target_x=midboss.target_x;shots.target_y=midboss.target_y;
+            if(weather_frame&&stage==0&&midboss.phase_frame==1)road_weather.start_stage1_weather();
         }
         if(midboss2_enabled&&midboss2.active){
             Midboss2Core::Hooks h;
@@ -586,6 +645,7 @@ public:
             h.damage=[&](int x,int y,int w,int height){unsigned value=shots.damage(page,x,y,w,height,[&](const auto&s){if(effects_enabled)sparks.add(s.left,s.top,int(s.speed),int(s.count),s.as_sprite,page);});if(bomb_enabled)value+=bomb.damage(logic_frame);if(effects_enabled)score_core.add_hit_lowword(std::uint16_t(value));return value;};
             h.score=[&](unsigned n){if(effects_enabled)score_core.add(n);};h.sound=[&](unsigned n){request_sound(n);};h.spark=[&](const auto&s){if(effects_enabled)sparks.add(s.x,s.y,s.speed,s.count,s.sprite,page);};
             midboss2.update(page,scroll.line,h);shots.target_x=midboss2.target_x;shots.target_y=midboss2.target_y;
+            if(weather_frame&&stage==1&&midboss2.phase_frame==1)road_weather.start_lightning();
         }
         if(midboss3_enabled&&midboss3.active){
             Midboss3Core::Hooks h;
@@ -595,6 +655,13 @@ public:
             midboss3.update(page,scroll.line,runtime.scroll.attempted_pixels-scroll_attempt_before,unsigned(rank),h);shots.target_x=midboss3.target_x;shots.target_y=midboss3.target_y;
         }
         if(marisa_enabled){
+            // MAIN consumes the shared ring before the attack dispatcher, even
+            // when all 30 decorative star slots are in use. Rendering is separate.
+            if(marisa_star_rules){
+                std::optional<std::uint16_t> star_sample;
+                if(marisa_background_star_draw(logic_frame))star_sample=runtime.random.next16();
+                marisa_backdrop.tick(logic_frame,star_sample);
+            }
             MarisaCore::Hooks h;h.collision_display=display;
             h.bullet=[&](const auto &r){if(!bullet_core.add(r,page,player.x,player.y,runtime.random,bomb_enabled&&bomb.active))throw std::runtime_error("Unsupported Marisa bullet");};
             const auto damage_query=[&](int x,int y,int w,int height,unsigned mask){
@@ -616,7 +683,7 @@ public:
             h.player_hit=[&]{if(survival_enabled)life.register_hit();};
             h.invincibility=[&](unsigned n){life.invincibility=std::uint8_t(n);};
             const auto front=life.positions[page^1];
-            marisa.update(h,{survival_enabled?front.x:player.x,survival_enabled?front.y:player.y,pickups.power,player.x,unsigned(rank)});
+            marisa.update(h,{survival_enabled?front.x:player.x,survival_enabled?front.y:player.y,pickups.power,player.x,unsigned(rank),marisa_star_rules});
             shots.target_x=marisa.target_x;shots.target_y=marisa.target_y;
         }
         if(sigma_enabled){
@@ -640,7 +707,13 @@ public:
             h.reduced=reduced_effects;
             sigma.update(page,logic_frame,h);
             shots.target_x=sigma.left[page]+60;shots.target_y=sigma.top[page]+60;
-            if(sigma.done){if(practice_mode&&!practice_show_dialogue)practice_completed=true;else start_postboss();return;}
+            if(sigma.done){
+                // MAIN runs the player/item/projectile tail, flips and advances
+                // both clocks before invoking sigma_end. Clear bypasses BF60.
+                if(sigma_commit_clear_frame)finish_gameplay_frame(page,logic_frame,nullptr,false,true);
+                if(practice_mode&&!practice_show_dialogue)practice_completed=true;else start_postboss();
+                return;
+            }
         }
         if(mima_enabled){
             MimaCore::Hooks h;h.collision_display=display;
@@ -669,7 +742,7 @@ public:
             h.tone=[&](unsigned n){mima_tone=n;};
             mima_draws.clear();mima.render_background(h,reduced_effects);
             const auto front=life.positions[page^1];
-            mima.update(h,{survival_enabled?front.x:player.x,survival_enabled?front.y:player.y,player.x,player.y,unsigned(rank),logic_frame,reduced_effects,page});
+            mima.update(h,{survival_enabled?front.x:player.x,survival_enabled?front.y:player.y,player.x,player.y,unsigned(rank),logic_frame,reduced_effects,page,mima_orb_rules});
             shots.target_x=mima.target_x;shots.target_y=mima.target_y;
         }
         if(stage==3&&!marisa_enabled&&midboss4.active){
@@ -736,8 +809,32 @@ public:
             h.spark=[&](int x,int y,int speed,int count,bool sprite){if(effects_enabled)sparks.add(x,y,speed,count,sprite,page);};
             rika.update(page,logic_frame,h);shots.target_x=rika.target_x;shots.target_y=rika.target_y;
         }
+        if(ordered_mima){
+            if(mima.event!=MimaCore::Event::None){
+                // MAIN 1654–1668 and 21050–21086: the dialogue interrupts
+                // boss_update, before player, item, bullet and spark updates.
+                mima_frame_suspended=true;
+                start_mima_defeat();
+                return;
+            }
+            commit_mima_gameplay_frame(display);
+            return;
+        }
+        finish_gameplay_frame(page,logic_frame,display,extra_road_frame);
+    }
+    void commit_mima_gameplay_frame(CollisionFrame *display=nullptr){
+        const auto page=runtime.page;
+        const auto logic_frame=static_cast<std::uint32_t>(ticks);
+        rendered_page=page;
+        runtime.page^=1;++runtime.ticks;
+        finish_gameplay_frame(page,logic_frame,display,false);
+    }
+    void finish_gameplay_frame(unsigned page,std::uint32_t logic_frame,CollisionFrame *display,bool extra_road_frame,bool clearing_sigma=false){
         if(survival_enabled)life.player_phase_begin();
-        if(combat_enabled)shots.update(page,logic_frame);
+        // The original commits the suspended road tick after Rika's intro,
+        // so its first shot update observes local frame 1, not 0.
+        const auto shot_frame=logic_frame+unsigned(rika_score_order&&rika_enabled&&normal_rika_handoff);
+        if(combat_enabled)shots.update(page,shot_frame);
         if(survival_enabled){
             const unsigned normal=player.pose==PlayerMotion::LeanLeft?2:player.pose==PlayerMotion::LeanRight?3:0;
             life.player_phase_end(page,normal);player.x=life.current.x;player.y=life.current.y;
@@ -768,7 +865,16 @@ public:
         }
         if((rika_enabled||stones_enabled||stage==3||sigma_enabled)&&lasers.update(logic_frame,player.x,player.y,life.hit,[&](unsigned id){request_sound(id);},display)){++hit_checks;if(survival_enabled)life.register_hit();}
         if(bullet_core.update(page,player.x,player.y,logic_frame,display)){++hit_checks;if(survival_enabled)life.register_hit();}
-        if(effects_enabled){sparks.update(page);unsigned stock=life.lives,bomb_stock=life.bombs;score_core.update(stock,bomb_stock);life.lives=static_cast<std::uint8_t>(stock);life.bombs=static_cast<std::uint8_t>(bomb_stock);lives=int(stock);bombs=int(bomb_stock);if(life.game_over)score_core.commit();}
+        if(effects_enabled){
+            sparks.update(page);
+            // MAIN returns from the blocking boss-init callback before publishing
+            // this road tick's score. Retain the pending update across dialogue.
+            if(!clearing_sigma){
+                if(((rika_score_order&&stage==0)||(stones_rules&&stage==2))&&!practice_mode&&can_start_preboss())
+                    rika_score_update_pending=true;
+                else publish_gameplay_score();
+            }
+        }
         while(consumed_pickup_sounds<pickups.sounds.size())request_sound(pickups.sounds[consumed_pickup_sounds++]);
         while(observed_extend_sounds<score_core.sound8){++observed_extend_sounds;request_sound(8);}
         if(extra_road_frame){
@@ -780,7 +886,7 @@ public:
             scroll=runtime.scroll;
         }
         ++resident_frame;++ticks;if(rika_enabled)++rika_stage_frame;
-        if(survival_enabled){life.advance_playperf(rika_enabled?rika_stage_frame:std::uint32_t(ticks),unsigned(rank));bullet_core.playperf=life.playperf;}
+        if(survival_enabled&&!clearing_sigma){life.advance_playperf(rika_enabled?rika_stage_frame:std::uint32_t(ticks),unsigned(rank));bullet_core.playperf=life.playperf;}
         if(preboss_enabled&&runtime.scroll.done&&!rika_enabled&&!meira_enabled&&!preboss_started)start_preboss();
         if(display&&hitbox_battle_visible())display->publish(this,ticks,sigma_enabled&&sigma.shake);
     }
@@ -1076,8 +1182,16 @@ private:
             sigma_art->put(pixels,background,129,224,48);
             draw_mima_dialogue_player(pixels);
         }dialogue_art->render(pixels,background,bank,dialogue);return;}
+        auto road_palette=background.palette;
+        if(stage==0)road_weather.winter_palette(road_palette);
+        if(stage==2&&stage3_backdrop.age>=200)road_palette[0]=stage3_backdrop.color;
         if(extra_road_enabled)extra_tiles.render(pixels,background);
-        else StageScene::render(pixels,false,stage4_overlay_enabled(stage,rendered_page,runtime.scroll.done,reduced_effects));
+        else StageScene::render(pixels,false,stage4_overlay_enabled(stage,rendered_page,runtime.scroll.done,reduced_effects),&road_palette);
+        if(stage==0||stage==1){
+            const auto color=stage5_rgb(road_palette[stage==0?8:3]);
+            road_weather.draw_particles(rendered_page,[&](int x,int y,int size){paint_mima(pixels,{MimaPaint::Dot,x,y,size,0,0},color);});
+        }
+        if(stage==2)stage3_backdrop.draw([&](int x,int y){paint_mima(pixels,{MimaPaint::Dot,x,y,1,0,0},stage5_rgb(road_palette[7]));});
         // Boss backgrounds replace the terrain before any battle sprites.
         if(marisa_enabled)clear_marisa_playfield(pixels,384);
         if(sigma_enabled)
@@ -1100,6 +1214,12 @@ private:
         if(bomb_enabled&&bomb_art)bomb_art->render(pixels,background,bomb);
         // th02_main.asm:1655–1657 draws Bomb before the boss update and its paints.
         if(sigma_enabled)draw_sigma(pixels);
+        if(marisa_enabled){
+            const auto color=stage5_rgb(background.palette[marisa_backdrop.color]);
+            marisa_backdrop.draw(rendered_page,reduced_effects,[&](int x,int y,int size){
+                paint_mima(pixels,{MimaPaint::Dot,x,y,size,0,0},color);
+            });
+        }
         for(const auto &s:runtime.enemies.slots){if(s.raw[0xe]!=1||s.raw[0x10])continue;const auto type=s.word(0xc);const auto &raw=script.enemies.at(type).raw;const unsigned base=unsigned(raw[8])|(unsigned(raw[9])<<8);if(!base)continue;const unsigned pattern=s.word(0x14)==2?s.word(0x12):base+s.word(0x12);bank.put(pixels,background,pattern,enemy_s16(s.word(rendered_page*4)),enemy_s16(s.word(rendered_page*4+2)));}
         if(combat_enabled){
             for(unsigned i=0;i<25;++i)if(death_patterns[i]){const auto &s=runtime.enemies.slots[i];bank.put(pixels,background,*death_patterns[i],enemy_s16(s.word(rendered_page*4)),enemy_s16(s.word(rendered_page*4+2)));}
@@ -1163,16 +1283,24 @@ private:
         if(effects_enabled){
             // Exact eight cels from ReC98/th02/sprites/sparks.bmp (64x8,1bpp).
             constexpr std::array<std::array<unsigned,8>,8> rows={{{0x10,0x40,0,0,0x40,0,0,0x3c},{0x10,0x21,0x42,0,0x21,0x42,0,0x42},{0x10,0x12,0x24,0x24,0x12,0x24,0x24,0x81},{0x1f,0x1c,0x18,0x18,0x1c,0x18,0x18,0x99},{0xf8,0x38,0x18,0x18,0x38,0x18,0x18,0x99},{8,0x48,0x24,0x24,0x48,0x24,0x24,0x81},{8,0x84,0x42,0,0x84,0x42,0,0x42},{8,2,0,0,2,0,0,0x3c}}};
-            auto color=background.palette[14];const auto rgb=(unsigned(color[0])<<16)|(unsigned(color[1])<<8)|color[2];
+            auto color=road_palette[14];const auto rgb=(unsigned(color[0])<<16)|(unsigned(color[1])<<8)|color[2];
             for(const auto &s:sparks.slots)if(s.flag==1){const int left=SparkCore::pixel(s.position[rendered_page][0]),top=SparkCore::pixel(s.position[rendered_page][1]);for(unsigned y=0;y<(s.sprite?8u:1u);++y)for(unsigned x=0;x<(s.sprite?8u:1u);++x)if(!s.sprite||(rows[y][s.age%8]&(128>>x))){const int px=left+int(x),py=top+int(y);if(px>=32&&px<416&&py>=16&&py<384)pixels[py*640+px]=rgb;}}
         }
         if(mima_enabled)apply_mima_tone(pixels,mima_tone);
-        if(death_fx.shift)for(int y=16;y<384;++y){
+        const bool opening_presentation=stage==2&&battle_presentation()&&stage3_backdrop.shaking();
+        const auto shift=death_fx.shift+(opening_presentation?stage3_backdrop.shift(reduced_effects):0u);
+        if(shift)for(int y=16;y<384;++y){
             auto first=pixels.begin()+y*640+32;
-            std::copy(first+death_fx.shift,first+384+death_fx.shift,first);
-            std::fill_n(first+384,death_fx.shift,0u);
+            std::copy(first+shift,first+384+shift,first);
+            std::fill_n(first+384,shift,0u);
         }
-        if(death_fx.tone!=100)apply_mima_tone(pixels,death_fx.tone);
+        if(opening_presentation){
+            // The native surface outside the playfield is host padding, not
+            // a PC-98 palette-indexed backdrop.
+            const auto tone=stage3_backdrop.tone(reduced_effects);
+            if(tone!=100)for(unsigned y=16;y<384;++y)
+                apply_mima_tone(pixels.subspan(y*640+32,384),tone);
+        }else if(death_fx.tone!=100)apply_mima_tone(pixels,death_fx.tone);
         // Approximate Sigma's one-word GDC offset without moving host HUD or collisions.
         if(sigma_view_shift())for(int y=16;y<384;++y){
             auto first=pixels.begin()+y*640+32;

@@ -22,6 +22,44 @@ int main(int argc,char**argv){try{if(argc<2)throw std::runtime_error("need asset
  // Acceleration has no original frame_delay:finish text on that update, but a
  // held key cannot satisfy the separate release-and-new-press handshake.
  {auto d=soew::StageDialogue::decode(soew::StageScene::read(std::filesystem::path(argv[1])/"STAGE0.TXT"));d.start_preboss();for(unsigned i=0;i<23;++i)d.tick(false,false);d.tick(true,true);check(d.phase==soew::StageDialogue::Phase::KeyDelay&&d.reveal.waiting);for(unsigned i=0;i<20;++i)d.tick(true,true);check(d.current==0);}
+ // Revision 3 must award the outstanding score before the normal transfer.
+ {auto s=setup(argv[1],0,3);s.rika_score_order=true;
+  for(unsigned i=0;i<20000&&!s.dialogue.active();++i){s.life.invincibility=200;s.tick(0);}
+  check(s.dialogue.active()&&s.rika_score_update_pending);
+  const auto resident=s.resident_frame;
+  const auto ticks=s.ticks;
+  s.score_core.score=91689;s.score_core.delta=90;s.score_core.transferred=2;
+  for(unsigned i=0;i<3000&&!s.rika_enabled;++i){
+    const bool confirm=s.dialogue.phase==soew::StageDialogue::Phase::KeyDelay&&i%8>=4;
+    s.tick(0,confirm);
+    if(!s.rika_enabled)check(s.score_core.score==91689&&s.score_core.delta==90&&s.rika_score_update_pending);
+  }
+  check(s.rika_enabled&&!s.rika_score_update_pending&&s.resident_frame==resident&&s.ticks==ticks);
+  check(s.score_core.score==91691&&s.score_core.delta==88);
+  // The held-over road tick leaves the first Rika shot-update at local 1.
+  // A type-5 impact must not age to 6 on this first tick (modulo 4).
+  s.shots.slots={};
+  auto &q=s.shots.slots[0];q.flag=1;q.type=5;q.position={{{1600,3200},{1600,3200}}};
+  s.tick(0);
+  check(s.rika_stage_frame==1&&q.flag==1&&q.type==5);
+ }
+ // Revision 4 defers the Stones road-tick publication across the blocking dialog.
+ for(bool compatible:{false,true}){
+  auto s=soew::EncounterScene::load(argv[1],2,0,3,3,2);
+  s.stones_rules=compatible;s.enable_effects();s.enable_preboss();
+  for(unsigned i=0;i<20000&&!s.dialogue.active();++i)s.tick(0);
+  check(s.dialogue.active()&&s.rika_score_update_pending==compatible);
+  const auto ticks=s.ticks;
+  const auto resident=s.resident_frame;
+  s.score_core.score=429597;s.score_core.delta=33;s.score_core.transferred=2;
+  for(unsigned i=0;i<3000&&!s.stones_enabled;++i){
+   const bool confirm=s.dialogue.phase==soew::StageDialogue::Phase::KeyDelay&&i%8>=4;
+   s.tick(soew::Shot,confirm,true);
+   check(s.ticks==ticks&&s.resident_frame==resident);
+  }
+  check(s.stones_enabled&&s.stones.stock_sweep_limit==compatible&&!s.rika_score_update_pending);
+  check(s.score_core.score==(compatible?429599u:429597u)&&s.score_core.delta==(compatible?31u:33u));
+ }
  // Original bonus grant intentionally retains delta; capped lives don't add bombs.
  {soew::ScoreCore s;s.score=99990;s.delta=20;unsigned lives=5;s.grant_dialogue_bonus(lives);check(s.score==100010&&s.delta==20&&lives==5&&s.extends==1&&s.sound8==0);s.score=199990;lives=2;s.grant_dialogue_bonus(lives);check(lives==3&&s.extends==2&&s.delta==20&&s.sound8==1);}
  std::cout<<"preboss_checks="<<checks<<" failures=0\n";return 0;

@@ -81,8 +81,9 @@ struct SigmaCore {
         const int x=left[back],y=top[back],mx=x+60,my=y+60; // Cached before the attack moves Sigma.
         if(!(stage_frame&1)){
             orbit_decor_angle=std::uint8_t(orbit_decor_angle+8);
-            orbit_decor(200,224,orbit_decor_angle,h.reduced);
-            orbit_decor(200,224,orbit_decor_angle+128,h.reduced);
+            // TH02 MAIN 15724–15754: Pascal (224,200), two byte radii.
+            orbit_decor(224,200,orbit_decor_angle,h.reduced);
+            orbit_decor(224,200,std::uint8_t(orbit_decor_angle+128),h.reduced);
         }
         if(dying){
             if(retire(back,x,y,h)){done=true;return;}

@@ -68,6 +68,9 @@ void fixed_legacy_layout(const NativeReplayConfig &config){
     check(decode(golden)==run);
     check(encode(run)==golden&&encode(run,version)==golden);
     check(listing(golden)==NativeReplayListing{config,{},0,{}});
+    auto malformed=golden;malformed[10]|=0x40;reseal(malformed);check_rejected_bytes(malformed);
+    run.config.english=true;check_rejected([&]{encode(run);});
+    run.config.english=false;run.config.rules_revision=2;check_rejected([&]{encode(run);});
 }
 
 void fixed_v2_layout(const NativeReplay &run,const Bytes &bytes){
@@ -176,6 +179,92 @@ void v3_payload_cases(const NativeReplay &run,const Bytes &bytes_v2){
     maximum.events.push_back(maximum.events.back());
     ++maximum.summary->ticks;++maximum.summary->stage_checks[maximum.summary->final_stage]->ticks;
     check_rejected([&]{encode(maximum);});
+}
+
+void story_rules_revision_cases(const NativeReplay &legacy){
+    for(bool english:{false,true}){
+        auto run=legacy;run.config.rules_revision=2;run.config.english=english;
+        for(auto format:{v2_version,current_version}){
+            const auto bytes=encode(run,format);
+            auto expected=encode(legacy,format);
+            expected[54]=2;
+            if(english)expected[10]|=0x40;
+            reseal(expected);
+            check(bytes==expected&&decode(bytes)==run);
+            auto meta=listing(encode(legacy,format));meta.config=run.config;
+            check(listing(bytes)==meta&&meta.seek_stages==(1u<<1));
+            for(std::uint8_t revision:{0,8,255}){
+                auto malformed=bytes;malformed[54]=revision;reseal(malformed);check_rejected_bytes(malformed);
+                auto invalid=run;invalid.config.rules_revision=revision;
+                check_rejected([&]{encode(invalid,format);});
+            }
+            for(auto revision:{rika_score_rules_revision,stones_rules_revision,marisa_star_rules_revision,mima_orb_rules_revision,mima_defeat_rules_revision}){
+                auto revised=run;revised.config.rules_revision=revision;
+                auto revised_bytes=bytes;revised_bytes[54]=revision;reseal(revised_bytes);
+                if(format==current_version){
+                    check(encode(revised,format)==revised_bytes&&decode(revised_bytes)==revised);
+                    check(listing(revised_bytes).config==revised.config);
+                }else{
+                    check_rejected_bytes(revised_bytes);
+                    check_rejected([&]{encode(revised,format);});
+                }
+            }
+            auto malformed=bytes;malformed[10]|=0x80;reseal(malformed);check_rejected_bytes(malformed);
+        }
+        const auto repeated=repeated_run(run,2048);
+        const auto compressed=encode(repeated);
+        check(get(compressed,22,2)==deflate_payload&&decode(compressed)==repeated);
+        check(listing(compressed).config==run.config);
+    }
+
+    auto invalid=legacy;invalid.config.english=true;check_rejected([&]{encode(invalid);});
+    for(auto format:{v2_version,current_version}){
+        auto malformed=encode(legacy,format);malformed[10]|=0x40;reseal(malformed);check_rejected_bytes(malformed);
+    }
+
+    // These starts are legal in revision 1, but not ordinary Stage 1 Story runs.
+    for(auto config:{NativeReplayConfig{1234,1},NativeReplayConfig{1234,0,1,4},
+                     NativeReplayConfig{1234,3,1,1,2,3,1,false,false,true},
+                     NativeReplayConfig{1234,4,1,1,2,3,1,false,false,false,true},
+                     NativeReplayConfig{1234,5,1,4,2,3,1,false,false,false,false,false,true}}){
+        auto other=legacy;other.config=config;other=repeated_run(other,1);
+        auto malformed=encode(other);malformed[54]=2;reseal(malformed);check_rejected_bytes(malformed);
+        other.config.rules_revision=2;check_rejected([&]{encode(other);});
+        NativeReplayRecorder recorder(other.config);check(!recorder.record(other.events.front()));
+    }
+
+    auto ex=legacy;
+    ex.config=NativeReplayConfig{1234,5,1,4,2,1,1,false,false,false,false,false,true};
+    ex=repeated_run(ex,1);
+    const auto ex_v2=encode(ex,v2_version);
+    auto forbidden=ex_v2;forbidden[54]=extra_sigma_commit_rules_revision;reseal(forbidden);
+    check_rejected_bytes(forbidden);
+    ex.config.rules_revision=extra_sigma_commit_rules_revision;
+    const auto ex_v3=encode(ex);
+    check(ex_v3[54]==extra_sigma_commit_rules_revision&&decode(ex_v3)==ex&&listing(ex_v3).config==ex.config);
+    check_rejected([&]{encode(ex,v2_version);});
+    auto wrong_mode=ex;wrong_mode.config.extra=false;check_rejected([&]{encode(wrong_mode);});
+    auto wrong_rank=ex;wrong_rank.config.rank=3;check_rejected([&]{encode(wrong_rank);});
+
+    PracticeSpec spec;spec.stage=0;spec.section=PracticeSection::Chapter;spec.chapter_id=45;
+    for(auto [format,rule]:{std::pair{practice_version,PracticeStartRule::LegacyV4},
+                            std::pair{calibrated_practice_version,PracticeStartRule::Calibrated}}){
+        auto practice=repeated_run(legacy,1);
+        practice.config=practice_replay_config(spec,2,false,false);
+        practice.practice=NativeReplayPractice{spec,Language::English,1,rule};
+        const auto bytes=encode(practice);
+        check(get(bytes,8,2)==format&&bytes[54]==1&&(bytes[10]&0x40)==0&&decode(bytes)==practice);
+        auto malformed=bytes;malformed[54]=2;reseal(malformed);check_rejected_bytes(malformed);
+        malformed=bytes;malformed[10]|=0x40;reseal(malformed);check_rejected_bytes(malformed);
+        practice.config.english=true;check_rejected([&]{encode(practice);});
+        practice.config.english=false;practice.config.rules_revision=2;check_rejected([&]{encode(practice);});
+    }
+
+    auto run=legacy;run.config.rules_revision=2;run.config.english=true;
+    NativeReplayRecorder recorder(run.config);
+    for(const auto &event:run.events)check(recorder.record(event));
+    check_rejected([&]{encode(recorder.replay());}); // A revision-2 recording needs its summary.
+    check(recorder.finalize(*run.summary)&&decode(encode(recorder.replay()))==recorder.replay());
 }
 
 void v4_practice_cases(){
@@ -341,6 +430,7 @@ int main(int argc,char **argv){
         const auto bytes_v2=encode(run,v2_version);
         fixed_v2_layout(run,bytes_v2);
         v3_payload_cases(run,bytes_v2);
+        story_rules_revision_cases(run);
         v4_practice_cases();
         check_rejected([&]{encode(saved,v2_version);});check_rejected([&]{encode(saved,current_version);});
         check(!inspect_native_replay(first).summary&&inspect_native_replay(first).name.empty());

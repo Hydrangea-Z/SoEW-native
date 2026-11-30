@@ -1,6 +1,7 @@
 #include "replay_session.hpp"
 #include "encounter_info.hpp"
 #include "opening.hpp"
+#include "shot_input.hpp"
 #include <iostream>
 #include <source_location>
 
@@ -394,11 +395,15 @@ void extra_loss(const fs::path &root){
     std::cout<<"Extra input-only Game Over: samples="<<run.summary->ticks<<'\n';
 }
 
-void campaign_clear(const fs::path &root){
-    NativeReplayConfig c;c.stage5_mainline=true;c.reduced=true;c.shot=0;c.rank=0;c.lives=4;
+void campaign_clear(const fs::path &root,bool fidelity=false){
+    NativeReplayConfig c;c.stage5_mainline=true;c.reduced=!fidelity;c.shot=0;c.rank=fidelity?3:0;c.lives=4;
+    if(fidelity){c.rules_revision=native_replay_detail::story_rules_revision;c.english=true;c.autofire=true;c.seed=295;}
     auto live=load_replay_scene(root,c);
     Capture capture(c);
     const auto protect=[](EncounterScene &s){s.life.invincibility=200;};
+    ShotInput shot_input;
+    shot_input.event(true,ShotInputMode::Autofire12Hz);
+    bool saw_press=false,saw_release=false;
     for(unsigned i=0;i<200000&&!capture.session.summary();++i){
         protect(live);
         const auto ctx=replay_tick_context(live);
@@ -413,20 +418,37 @@ void campaign_clear(const fs::path &root){
         if(live.mima_enabled){target=live.mima.left+64;y=248;}
         const auto dx=target-(live.player.x+8);
         const std::uint16_t movement=target<0?0:(dx>4?Right:dx<-4?Left:0)|(live.player.y>y?Up:0);
-        capture.tick(live,Shot|movement);
+        const bool firing=!fidelity||shot_input.tick(ShotInputMode::Autofire12Hz);
+        saw_press|=firing;saw_release|=!firing;
+        capture.tick(live,(firing?Shot:0)|movement);
     }
+    if(fidelity)check(saw_press&&saw_release);
     capture.finish(live);
     const auto run=bytes_roundtrip(capture.run);
-    std::cout<<"Campaign protected fixture: samples="<<run.summary->ticks<<" end_stage="<<unsigned(run.summary->final_stage)+1
+    std::cout<<(fidelity?"Fidelity English Lunatic A / Autofire protected fixture: samples=":"Campaign protected fixture: samples=")<<run.summary->ticks<<" end_stage="<<unsigned(run.summary->final_stage)+1
         <<" outcome="<<unsigned(run.summary->outcome)<<" continues="<<live.continues_used<<'\n';
     check(run.summary->outcome==NativeReplayOutcome::Clear&&run.summary->final_stage==4&&live.continues_used==0);
-    auto playback=load_replay_scene(root,c,Language::English);
+    auto playback=load_replay_scene(root,run.config,fidelity?Language::Japanese:Language::English);
+    if(fidelity)check(playback.language==Language::English&&playback.fidelity_rules&&playback.resident_frame==295);
     playback.set_hitbox_mode(HitboxMode::Self);
     const auto result=play(playback,run,protect);finished(result,run);
     const auto digest=replay_state_digest(live);
     check(result.stage_advances==4&&replay_state_digest(playback)==digest);
     auto accelerated=std::make_unique<EncounterScene>(load_replay_scene(root,c,Language::English));
     check_fast_parity(*accelerated,run,result,digest,protect);
+    if(fidelity){
+        auto seek=std::make_unique<EncounterScene>(load_replay_scene(root,run.config,Language::Japanese));
+        ReplaySession session(run);std::size_t cursor=0;
+        const auto boundary=story_replay_stage_start(run,1);
+        while(seek->stage==0){
+            protect(*seek);
+            check(session.step_playback(*seek,run,cursor,1).status==Status::Running);
+        }
+        check(cursor==boundary&&seek->language==Language::English&&seek->fidelity_rules);
+        ReplayStep step;
+        do{protect(*seek);step=session.step_playback(*seek,run,cursor);}while(step.status==Status::Running);
+        check(step.status==Status::Finished&&cursor==run.events.size()&&session.summary()==run.summary&&replay_state_digest(*seek)==digest);
+    }
 }
 
 void practice_language_baseline(const fs::path &root){
@@ -643,6 +665,7 @@ int main(int argc,char **argv){
         stage_boundary(root);
         input_only_stage5_clear(root);
         campaign_clear(root);
+        if(has_locale_assets(root))campaign_clear(root,true);
         protected_clear(root,false);
         protected_clear(root,false,true);
         if(fs::exists(root/"STAGE5.TXT")){protected_clear(root,true);extra_loss(root);}

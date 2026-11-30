@@ -148,5 +148,15 @@ int main(){try{
     check(death.done()&&death.stones[4].flag==Core::Flag::Removed&&death.death_effect_count==0&&death.target_x==-1,"final invalidation completes battle");
     death.update(1,123,200,dh);
     check(invincibility==200&&death_score==30000&&sounds==std::vector<unsigned>{4,18,18,14,14}&&death_items==0,"north death rewards and effect sounds");
+    // JBE compares the raw byte to 0x82: angle 0x80 is emitted at tick 68.
+    for(auto phase:{Core::Phase::NorthFirstAttacks,Core::Phase::NorthFinalAttacks}){
+        Core stock;stock.stock_sweep_limit=true;stock.phase=phase;stock.north_attack=1;
+        std::vector<unsigned> angles;Core::Hooks hooks;
+        hooks.bullet=[&](const auto &b){angles.push_back(b.angle);};
+        for(unsigned i=0;i<67;++i)stock.update(3,208,344,hooks);
+        check(stock.north_attack==1&&stock.phase_frame==67&&angles.size()==16&&angles.back()==120,"stock sweep remains active after angle 120");
+        stock.update(3,208,344,hooks);
+        check(stock.north_attack==2&&stock.phase_frame==0&&angles.size()==17&&angles.back()==128,"stock sweep emits angle 128 before ending");
+    }
     std::cout<<"stones_first_half_contract passed\n";return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

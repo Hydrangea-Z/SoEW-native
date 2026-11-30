@@ -42,7 +42,7 @@ struct MarisaCore {
     bool death_zoom=false,cleared=false;
     std::uint8_t death_angle=0xe0;
     bool terminal_death_frame() const {return defeated&&cleared&&death_frame==100&&death_effect_count!=0;}
-    struct Player {int front_x,front_y;unsigned power;int x=-32768;unsigned rank=1;};
+    struct Player {int front_x,front_y;unsigned power;int x=-32768;unsigned rank=1;bool stock_timing=false;};
     int left=176,top=64;
     unsigned phase_frame=0,pattern=128;
     Phase phase=Phase::Opening;
@@ -295,6 +295,9 @@ struct MarisaCore {
                     EnemyBulletRequest r;r.left=left+(exposed?64:44);r.top=top+(exposed?16:64);
                     r.angle=angle;r.group=0x20;r.speed=exposed?60:50;h.bullet(r);
                 }
+                // MAIN fires the exposed spiral before clearing its timer.
+                // The 510-tick path is the fallback while the shield remains.
+                if(player.stock_timing&&exposed&&f>270){phase_frame=0;pattern=128;}
             }
         }else if(f>=510){phase_frame=0;pattern=128;}
         advance_approach(h,player);

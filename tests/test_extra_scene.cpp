@@ -64,6 +64,7 @@ int wmain(int argc,wchar_t **argv){try{
         check_sigma_bomb_layers(root,shot);
         auto s=EncounterScene::load(root,5,shot,4,2,1);
         s.enable_extra();s.combat_enabled=s.survival_enabled=s.pickup_enabled=true;
+        s.sigma_commit_clear_frame=true;
         s.reduced_effects=shot==2;s.enable_effects();s.enable_bombing();
         std::vector<std::uint32_t> pixels(640*400),second(pixels.size());
         unsigned damage_phases=0,boss_ticks=0;
@@ -81,7 +82,17 @@ int wmain(int argc,wchar_t **argv){try{
                 if(!bombed&&s.sigma.phase==3){input|=Bomb;bombed=true;}
             }
             const auto damage=s.sigma.damage_taken;
+            const auto finished=s.sigma.done;
+            const auto ticks=s.ticks;
+            const auto road_ticks=s.runtime.ticks;
+            const auto resident=s.resident_frame;
+            const auto page=s.runtime.page;
+            const auto transferred=s.score_core.transferred;
             s.tick(input,key);
+            if(!finished&&s.sigma.done){
+                check(s.ticks==ticks+1&&s.runtime.ticks==road_ticks+1&&s.resident_frame==resident+1&&s.runtime.page==(page^1));
+                check(s.dialogue.active()&&s.dialogue.postboss&&s.score_core.transferred==transferred);
+            }
             if(s.runtime.blocked)throw std::runtime_error(s.runtime.blocked->result.reason);
             if(s.sigma.blocked)throw std::runtime_error(s.sigma.blocked);
             check(!s.weapon_blocked&&!s.life.game_over&&!s.continue_prompt());

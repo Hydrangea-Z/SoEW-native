@@ -218,6 +218,21 @@ void deterministic_full_core(){
     CHECK(std::string_view(missing.sigma.blocked)=="sigma: invalid back page");
 }
 
+void decorative_rings(){
+    Harness h;
+    const auto has_dot=[&](int x,int y,int size){
+        return std::any_of(h.sigma.paints.begin(),h.sigma.paints.end(),[&](const auto &p){
+            return p.kind==SigmaCore::Paint::Dot&&p.color==4&&p.x==x&&p.y==y&&p.a==size;
+        });
+    };
+    h.step();
+    CHECK(has_dot(232,200,1)&&has_dot(360,200,3));
+    h.step();CHECK(!has_dot(232,200,1)); // The opposite page is cleared, not interpolated.
+    h.advance(31); // At frame 32, the main radius is 136, and 136+128 wraps to 8.
+    CHECK(has_dot(360,200,3)&&has_dot(232,200,1));
+    CHECK(h.random_calls==0);
+}
+
 int main(){
-    intro_damage_and_cycle();rain_and_bursts();orbit_and_lasers();opposed_and_final_patterns();retirement();deterministic_full_core();
+    intro_damage_and_cycle();rain_and_bursts();orbit_and_lasers();opposed_and_final_patterns();retirement();deterministic_full_core();decorative_rings();
 }

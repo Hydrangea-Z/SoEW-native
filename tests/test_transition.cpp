@@ -105,4 +105,104 @@ int main(int argc,char**argv){try{if(argc!=2)throw std::runtime_error("need asse
     }
     check(with_overlay.phase==P::Battle);
 }
+{
+    using P=soew::StageTransition::Phase;
+    using Particle=soew::RoadWeather::Particle;
+    struct Handoff {std::uint32_t seed;std::uint8_t old_cursor,new_byte;unsigned active,first_free,x,speed;};
+    // Seeds, cursors, active counts and first Stage 2 spawn observations from
+    // the two stock Continue traces. Slot positions here are constructed to
+    // verify copying, not a claimed reconstruction of those runs' 600 bytes.
+    constexpr std::array fixtures{
+        Handoff{11459,215,188,19,9,492,6},Handoff{11509,111,6,27,27,310,6},
+        Handoff{11509,255,0,50,50,0,0} // Constructed cursor-wrap/full-pool case.
+    };
+    for(const auto &f:fixtures){
+        auto s=soew::EncounterScene::load(argv[1],0,1,0,4,2);
+        s.fidelity_rules=true;
+        s.enable_effects(295);
+        check(s.resident_frame==295&&s.runtime.random.cursor==1);
+        s.resident_frame=f.seed;s.runtime.random.cursor=f.old_cursor;
+        s.road_weather.stage1_counter=1002;
+        s.road_weather.lightning_frame=540;s.road_weather.lightning_next=667;
+        unsigned placed=0;
+        for(unsigned i=0;i<s.road_weather.slots.size();++i){
+            const bool live=i!=f.first_free&&placed<f.active;
+            placed+=live;
+            s.road_weather.slots[i]={live?Particle::Live:(i==f.first_free?Particle::Erase:Particle::Free),
+                {std::int16_t(160+i),std::int16_t(150+i)},{std::int16_t(30+i),std::int16_t(35+i)},5};
+        }
+        s.transition.phase=P::Ready;
+        auto n=s.next_stage();
+        check(n.fidelity_rules&&n.stage==1&&n.ticks==0&&n.resident_frame==f.seed&&n.runtime.page==0);
+        check(n.road_weather.slots==s.road_weather.slots&&n.road_weather.stage1_counter==1002&&
+              n.road_weather.stage2_counter==0&&n.road_weather.lightning_frame==0&&n.road_weather.lightning_next==667);
+        // Independent recurrence: 128 calls seed sparks before 256 fill bytes.
+        auto irand=f.seed;
+        for(unsigned i=0;i<128;++i)irand=irand*0x015a4e35u+1;
+        std::array<std::uint8_t,256> expected{};
+        for(auto &byte:expected){irand=irand*0x015a4e35u+1;byte=std::uint8_t(irand>>16);}
+        const auto next_cursor=std::uint8_t(f.old_cursor+1);
+        check(n.runtime.random.bytes==expected&&n.runtime.random.cursor==next_cursor);
+        check(n.items.ring_index==(expected[f.old_cursor]&7));
+        if(f.old_cursor!=255)check(n.runtime.random.bytes[next_cursor]==f.new_byte);
+        for(unsigned i=0;i<soew::StageTransition::fade_frames;++i)n.tick(soew::Shot);
+        check(n.transition.phase==P::Battle&&n.resident_frame==f.seed&&n.ticks==0&&
+              n.runtime.random.cursor==next_cursor&&n.road_weather.slots==s.road_weather.slots);
+        n.tick(0);
+        check(n.ticks==1&&n.resident_frame==f.seed+1&&n.runtime.random.cursor==next_cursor&&n.road_weather.stage2_counter==1);
+        check(n.road_weather.slots[0].left==std::array<std::int16_t,2>{145,150}&&
+              n.road_weather.slots[0].top==std::array<std::int16_t,2>{40,35});
+        n.tick(0);
+        check(n.ticks==2&&n.resident_frame==f.seed+2&&n.road_weather.stage2_counter==2);
+        if(f.first_free<50){
+            const auto &p=n.road_weather.slots[f.first_free];
+            check(n.runtime.random.cursor==std::uint8_t(next_cursor+2)&&p.flag==Particle::Live&&
+                  p.left[0]==int(f.x)&&p.left[1]==int(f.x-f.speed)&&p.top[0]==16&&p.top[1]==int(16+f.speed)&&p.speed==int(f.speed));
+        }else check(n.runtime.random.cursor==1); // Position draw only, no slot available.
+    }
+}
+{
+    auto s=soew::EncounterScene::load(argv[1],1,0,1,2,3);
+    s.fidelity_rules=true;s.enable_effects(18);s.enable_preboss();s.midboss2_enabled=true;
+    s.runtime.scroll.progress=80;
+    s.tick(0);
+    check(s.ticks==1&&s.midboss2.phase_frame==1&&s.road_weather.stage2_counter==1&&s.road_weather.lightning_frame==1);
+    const auto cursor=s.runtime.random.cursor;
+    const auto slots=s.road_weather.slots;
+    s.paused=true;
+    for(unsigned i=0;i<4;++i)s.tick(soew::Shot);
+    check(s.ticks==1&&s.resident_frame==1&&s.road_weather.stage2_counter==1&&s.road_weather.lightning_frame==1&&
+          s.runtime.random.cursor==cursor&&s.road_weather.slots==slots);
+    s.paused=false;s.runtime.scroll.done=true;
+    s.tick(0);
+    check(s.dialogue.active());
+    for(unsigned i=0;s.dialogue.active()&&i<256;++i){
+        s.tick(0,false,true);
+        check(s.ticks==1&&s.resident_frame==1&&s.road_weather.stage2_counter==1&&s.road_weather.lightning_frame==1&&
+              s.runtime.random.cursor==cursor&&s.road_weather.slots==slots);
+    }
+    check(s.meira_enabled&&!s.midboss2_enabled&&!s.dialogue.active());
+    s.tick(0);
+    check(s.ticks==2&&s.resident_frame==2&&s.road_weather.stage2_counter==2&&s.road_weather.lightning_frame==2&&
+          s.runtime.random.cursor==std::uint8_t(cursor+2)&&s.road_weather.slots[0].flag==soew::RoadWeather::Particle::Live);
+}
+{
+    auto s=soew::EncounterScene::load(argv[1],0,0,1,2,3);
+    s.fidelity_rules=true;s.enable_effects(295);s.enable_midboss();
+    s.runtime.scroll.progress=116;
+    const auto cursor=s.runtime.random.cursor;
+    s.tick(0);
+    check(s.ticks==1&&s.resident_frame==296&&s.midboss.phase_frame==1&&s.road_weather.stage1_counter==1&&s.runtime.random.cursor==cursor);
+    s.tick(0);
+    check(s.resident_frame==297&&s.road_weather.stage1_counter==2&&s.runtime.random.cursor==cursor);
+    s.runtime.scroll.done=true;
+    soew::RikaCore::Inherited handoff{0,0,0,0,0,0};
+    handoff.scroll_line=unsigned(s.runtime.scroll.line);
+    s.bind_rika_battle(handoff);
+    s.road_weather.stage1_counter=1002;
+    check(s.rika_stage_frame==0&&s.resident_frame==297);
+    s.tick(0);
+    check(s.rika_stage_frame==1&&s.resident_frame==298&&s.road_weather.stage1_counter==1000&&
+          s.runtime.random.cursor==std::uint8_t(cursor+2));
+}
 std::cout<<"transition_checks="<<checks<<" failures=0\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

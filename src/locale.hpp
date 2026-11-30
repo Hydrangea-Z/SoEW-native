@@ -45,7 +45,10 @@ struct LocalizedText {
 };
 
 namespace text {
-inline constexpr LocalizedText staff_fast_forward{L"Z長押し：4倍速", L"Hold Z: 4× speed", L"按住 Z：4 倍速", L"按住 Z：4 倍速"};
+inline constexpr LocalizedText staff_controls{L"Z長押し：演出加速　S短押し：スキップ", L"Hold Z: speed up animation | Tap S: skip staff",
+    L"按住 Z：加快动画　轻按 S：跳过职员表", L"按住 Z：加快動畫　輕按 S：跳過製作名單"};
+inline constexpr LocalizedText replay_staff_controls{L"Z長押し：4倍速　S短押し：スキップ", L"Hold Z: 4× speed | Tap S: skip staff",
+    L"按住 Z：4 倍速　轻按 S：跳过职员表", L"按住 Z：4 倍速　輕按 S：跳過製作名單"};
 inline constexpr LocalizedText extra{L"エキストラ", L"Extra",L"额外关卡",L"額外關卡"}, yes{L"はい", L"Yes",L"是",L"是"}, no{L"いいえ", L"No",L"否",L"否"},
     back{L"戻る", L"Back",L"返回",L"返回"}, resume{L"再開", L"Resume",L"继续游戏",L"繼續遊戲"}, restart{L"やり直す", L"Restart",L"重新开始",L"重新開始"},
     name{L"名前：", L"Name: ",L"名字：",L"名字："}, pause{L"一時停止", L"Pause Menu",L"暂停菜单",L"暫停選單"},

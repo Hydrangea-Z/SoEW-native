@@ -16,11 +16,12 @@ struct FakeScene {
     unsigned terminal_index=title_demo_play_ticks;
 };
 struct FakeStep {
-    void operator()(FakeScene &s,std::uint16_t input,unsigned index)const{
+    TitleDemoScoreSample operator()(FakeScene &s,std::uint16_t input,unsigned index)const{
         expect(input==(index?Shot:UpRight),"exact REC input, never live input");
         expect(*s.steps==index,"one simulation update per sampled input word");
         if(index==s.terminal_index)throw std::runtime_error("non-sampler phase");
         ++*s.steps;
+        return {*s.steps,index!=1};
     }
 };
 using Controller=BasicTitleDemoController<FakeScene,FakeStep>;
@@ -74,10 +75,12 @@ void controller_contract(){
     expect(demo.current()->number==1&&demo.next().number==2&&loads==0,"first demo selected before loading");
     expect(demo.update(true,false,load)&&last_loaded==1&&demo.phase()==P::Play&&demo.scene()&&steps==0,
            "successful load owns a separate step for presentation setup");
+    expect(demo.hud_score()==0,"Demo 1 starts with a clear score HUD");
     expect(demo.update(false,true,load)&&steps==0&&demo.phase()==P::Play,"suspend playback when ineligible");
     for(unsigned i=0;i<title_demo_play_ticks-1;++i){
         expect(demo.update(true,false,load)&&demo.phase()==P::Play&&demo.played_ticks()==i+1,
                "REC sampler advances exactly once per eligible update");
+        expect(demo.hud_score()==(i==1?1:i+1),"Demo 1 never draws an unpublished commit");
     }
     expect(demo.update(true,false,load)&&demo.phase()==P::Score&&demo.outcome()==O::Natural&&
            demo.played_ticks()==6949&&steps==6949&&!demo.scene(),"natural completion retires the scene and enters scoreboard");
@@ -89,7 +92,11 @@ void controller_contract(){
 
     wait_for_demo(demo,load);
     expect(demo.update(true,false,load)&&last_loaded==2&&demo.phase()==P::Play,"next idle selects DEMO2");
-    for(unsigned i=0;i<title_demo_play_ticks-1;++i)demo.update(true,false,load);
+    expect(demo.hud_score()==0,"Demo 2 does not carry over the preceding HUD value");
+    for(unsigned i=0;i<title_demo_play_ticks-1;++i){
+        demo.update(true,false,load);
+        expect(demo.hud_score()==i+1,"Demo 2 keeps its prior direct score display");
+    }
     expect(demo.update(true,true,load)&&demo.phase()==P::Rearm&&demo.outcome()==O::InputAbort&&
            !demo.scene()&&steps==6948,"live input on final tick aborts before simulation and skips Score");
     demo.update(true,false,load);
@@ -125,6 +132,32 @@ void controller_contract(){
            !missing.scene()&&missing.played_ticks()==0&&missing.error()=="missing REC","missing recording fails closed");
 }
 
+void demo1_original_score_contract(const std::filesystem::path &root){
+    TitleDemoController demo(true);
+    auto load=[&](const TitleDemoSpec &spec){return load_title_demo(root,spec,Language::Japanese,nullptr,true);};
+    wait_for_demo(demo,load);
+    expect(demo.update(true,false,load)&&demo.phase()==P::Play&&demo.hud_score()==0,"real Demo 1 starts with a clear score HUD");
+    for(unsigned i=0;i<title_demo_play_ticks;++i){
+        expect(demo.update(true,false,load),"real Demo 1 owns each playback tick");
+        if(i+1<title_demo_play_ticks)expect(demo.phase()==P::Play&&demo.scene(),"real Demo 1 stays playable until the last tick");
+        if(i==5599){
+            const auto &s=*demo.scene();
+            expect(s.life.total_misses==0&&s.score_core.score==188900&&s.score_core.delta==5154&&
+                   demo.hud_score()==188900,"stock score and pending immediately before the Miss");
+        }else if(i>=5600&&i<5688){
+            const auto &s=*demo.scene();
+            expect(s.life.total_misses==1&&s.score_core.score==194057&&s.score_core.delta==0&&
+                   demo.hud_score()==188900,"stock first Miss commits without a HUD update");
+        }else if(i==5688){
+            const auto &s=*demo.scene();
+            expect(s.score_core.score==194074&&s.score_core.delta==536&&s.score_core.transferred==17&&
+                   demo.hud_score()==194074,"stock first transfer after the Miss republishes the whole score");
+        }
+    }
+    expect(demo.phase()==P::Score&&demo.outcome()==O::Natural&&demo.hud_score()==265791,
+           "real Demo 1 reaches the original final HUD score and then the read-only scoreboard");
+}
+
 void original_asset_contract(const std::filesystem::path &root){
     struct Checkpoint {int x,y,playperf; unsigned scroll,lives,bombs,power,misses,spawns,score,delta,rng;};
     constexpr std::array<Checkpoint,3> expected{{
@@ -151,8 +184,43 @@ void original_asset_contract(const std::filesystem::path &root){
 int main(int argc,char **argv){
     try{
         recording_contract();controller_contract();
-        if(argc==2)original_asset_contract(std::filesystem::path(argv[1]));
-        else if(argc!=1)throw std::runtime_error("Usage: test_title_demo [original-assets-directory]");
+        if(argc>=2&&argc<=3){
+            const std::filesystem::path root(argv[1]);
+            original_asset_contract(root);demo1_original_score_contract(root);
+        }else if(argc!=1)throw std::runtime_error("Usage: test_title_demo [original-assets-directory [stock-demo3-score-events.csv]]");
+        if(argc==3){
+            std::ifstream input(argv[2]);
+            expect(bool(input),"stock Demo 3 score fixture missing");
+            std::vector<unsigned> expected;
+            std::string line;
+            std::getline(input,line);
+            while(std::getline(input,line)){
+                const auto a=line.find(',');
+                const auto b=line.find(',',a+1);
+                const auto c=line.find(',',b+1);
+                if(a==line.npos||b==line.npos||c==line.npos)throw std::runtime_error("Invalid stock score row");
+                const auto score=line.substr(b+1,c-b-1);
+                if(score.size()!=7||score.find_first_not_of("0123456789")!=line.npos)continue;
+                auto value=static_cast<unsigned>(std::stoul(score));
+                if(value&&(expected.empty()||expected.back()!=value))expected.push_back(value);
+            }
+            expect(expected.size()==3835&&expected.back()==103758,"Unexpected original score fixture");
+            auto run=load_title_demo(argv[1],title_demos[2],Language::Japanese,nullptr,true);
+            auto &s=*run.scene;
+            std::size_t index=0;
+            unsigned previous=0;
+            for(unsigned i=0;i<title_demo_play_ticks;++i){
+                TickTitleDemoScene{}(s,run.recording[i],i);
+                if(s.score_core.score==previous)continue;
+                previous=s.score_core.score;
+                if(index>=expected.size()||previous!=expected[index])throw std::runtime_error(
+                    "Demo 3 stock score event "+std::to_string(index+1)+" at tick "+std::to_string(i)+
+                    ": native="+std::to_string(previous)+" stock="+(index<expected.size()?std::to_string(expected[index]):"end"));
+                ++index;
+            }
+            expect(index==expected.size()&&s.life.lives==3&&s.life.bombs==3,"Demo 3 final stock checkpoint");
+            std::cout<<"Stock Demo 3: "<<index<<" score events, score="<<previous<<" lives=3 bombs=3\n";
+        }
         std::cout<<"Title demo contract passed\n";
         return 0;
     }catch(const std::exception &e){

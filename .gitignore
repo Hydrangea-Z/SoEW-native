@@ -1,0 +1,55 @@
+# Build output
+/build/
+/build-*/
+/out/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.obj
+*.o
+*.exe
+*.dll
+*.a
+*.pdb
+*.ilk
+
+# Extracted game data, saves and replays (never commit these)
+/content/
+/save/
+/rep/
+/user/
+/locale/
+*.sf2
+*.rep
+*.rec
+*.slowdown
+*.hdi
+*.fdi
+*.nhd
+*.hdd
+*.fmc
+*.mmdc
+*.bmp
+*.log
+/portable.ini
+/.workbuddy-ai/
+
+# Local research material
+/evidence/
+/runtime/
+/_archive/
+/work/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors
+/.vs/
+/.vscode/
+*.user
+/external/
+/patches/*.orig
+/patches/*.rej
+/build*/
+/build2/

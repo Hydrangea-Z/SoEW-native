@@ -200,16 +200,120 @@ void check_staff_music_clock(){
     EndingPlayer player(std::move(script));
     unsigned versions=0,verdicts=0;
     const auto sink=[&](const auto& step){versions+=step.event.kind==K::StaffVersion;verdicts+=step.event.kind==K::VerdictBackdrop;};
-    for(int i=0;i<120;++i)player.advance_display_frame({false,false,4},true,sink);
-    require(versions==0&&player.event_index()==0, "Fast-forward crossed an unheard cue");
-    for(int i=0;i<8;++i)player.advance_display_frame({false,false,5},true,sink);
-    require(versions==1&&player.event_index()==3, "Fast-forward did not stop at the next cue");
-    player.advance_display_frame({false,false,5},false,sink);
-    require(versions==1&&verdicts==0, "Release applied queued fast-forward steps");
-    require(player.advance_display_frame({false,false,6},true,sink)&&versions==2&&verdicts==0,
-            "Staff crossed the Verdict boundary in the fast display batch");
-    player.advance_display_frame({false,false,6},false,sink);
+    for(int i=0;i<120;++i)player.advance_display_frame({false,false,4},false,sink);
+    require(versions==0&&player.event_index()==0, "Unaccelerated live Staff stopped following the soundtrack");
+    for(int i=0;i<25;++i)player.advance_display_frame({true,true,4},true,sink);
+    require(versions==0&&player.event_index()==1, "Live Z did not start the scripted cue delay");
+    for(int i=0;i<4;++i)player.advance_display_frame({true,true,4},true,sink);
+    require(versions==1&&player.event_index()==4, "Live Z stalled on the next Staff music cue");
+    for(int i=0;i<96;++i)player.advance_display_frame({false,false,4},false,sink);
+    require(versions==1&&verdicts==0, "Release did not immediately return to normal speed");
+    require(player.advance_display_frame({true,true,4},true,sink)&&versions==2&&verdicts==0,
+            "Live Staff failed to leave a stale cue or crossed into the Verdict in the same batch");
+    player.advance_display_frame({true,true,4},false,sink);
     require(verdicts==1, "Verdict did not start on the next display step");
+}
+
+void check_staff_skip_tap() {
+    StaffSkipTap tap;
+    constexpr auto limit = StaffSkipTap::max_press_ms;
+    const auto press = [&](bool active = true, bool modified = false, bool repeat = false, std::uint32_t at = 100) {
+        tap.press(active, modified, repeat, at);
+    };
+    const auto release = [&](bool active = true, bool modified = false, std::uint32_t at = 120) {
+        tap.release(active, modified, at);
+    };
+    release();
+    require(!tap.take(), "Staff skip accepted a release without a fresh down event");
+    press();
+    require(!tap.take(), "Staff skip triggered before release");
+    release();
+    require(tap.take() && !tap.take(), "Staff skip did not consume exactly one tap");
+    press(); release(true, false, 100 + limit);
+    require(!tap.take(), "Long S press triggered Staff skip without a repeat");
+    press(); press(true, false, true); release();
+    require(!tap.take(), "Repeated S triggered Staff skip");
+    press(); tap.cancel_press(); release();
+    press(true, true); release();
+    press(); release(true, true);
+    require(!tap.take(), "Modified S triggered Staff skip");
+    press(false); release();
+    press(); release(false);
+    require(!tap.take(), "An S edge outside foreground Staff triggered skip");
+    for (unsigned boundary = 0; boundary < 3; ++boundary) {
+        // The host uses this same reset on focus, minimization and sizing changes.
+        press(); tap.reset(true); press(true, false, true); release();
+        require(!tap.take(), "A key held across a window boundary triggered skip");
+        press(); release(); tap.reset(false);
+        require(!tap.take(), "A queued tap survived a window boundary");
+    }
+    press(true, false, false, 0xfffffff0u); release(true, false, 4);
+    require(tap.take(), "A fresh S after re-arming or message tick wrap was lost");
+}
+
+void check_staff_skip(const EndingRun& run, bool replay, bool with_music) {
+    const auto script = make_ending_script(run);
+    using Draw = EndingDrawStep::Kind;
+    const bool staff = script.branch != EndingBranch::Extra;
+    const std::vector<K> targets = staff ? std::vector<K>{K::Fade, K::WaitMeasure, K::SlideToStaff, K::StaffRotate, K::Fade}
+                                         : std::vector<K>{K::RegisterScore};
+    for (std::size_t target_id = 0; target_id < targets.size(); ++target_id) {
+        EndingPlayer player(script);
+        unsigned staff_songs = 0, verdicts = 0, registrations = 0;
+        bool skip_blackout = false;
+        const auto draw = [&](const EndingDrawStep& step) {
+            staff_songs += step.kind == Draw::Event && step.event.kind == K::PlaySong && step.event.asset == "ENDING.M";
+            verdicts += step.kind == Draw::Event && step.event.kind == K::VerdictBackdrop;
+            registrations += step.kind == Draw::Event && step.event.kind == K::RegisterScore;
+            skip_blackout = staff && step.kind == Draw::Tone && step.value == 0 && step.event == script.events[script.staff.end - 1];
+        };
+        const auto advance = [&](bool gate, bool fast = false, unsigned measure = 58) {
+            const auto position = with_music ? std::optional<unsigned>(measure) : std::nullopt;
+            if (replay) return player.advance_replay_frame(fast, position, draw);
+            return player.advance_display_frame({true, gate, position}, fast, draw);
+        };
+        require(!player.skip_staff(draw), "Staff skip worked in the story or Extra opening");
+        if (!staff) {
+            for (unsigned frame = 0; frame < 30000 && !player.finished(); ++frame) {
+                require(!player.skip_staff(draw), "Staff skip affected Extra");
+                advance(frame % 16 >= 8);
+            }
+            require(player.finished() && staff_songs == 0 && verdicts == 0 && registrations == 1,
+                "Extra did not retain its original flow");
+            continue;
+        }
+        // Stop inside the target event, not just when a prior wait points at it.
+        const auto target = target_id == targets.size() - 1 ? script.staff.end - 1 :
+            static_cast<std::size_t>(std::find_if(script.events.begin() + script.staff.begin, script.events.begin() + script.staff.end,
+                [&](const auto& e) { return e.kind == targets[target_id]; }) - script.events.begin());
+        for (unsigned frame = 0; frame < 30000 && player.event_index() < target; ++frame) {
+            if (!staff_songs) require(!player.skip_staff(draw), "Staff skip preceded its song event");
+            advance(frame % 16 >= 8, false, target_id == 1 ? 4u : 58u);
+        }
+        require(staff_songs == 1 && player.staff_skip_available(), "Did not reach live Staff after its song event");
+        if (targets[target_id] != K::WaitMeasure || with_music) {
+            require(player.event_index() == target, "Staff skip fixture missed the target phase");
+            advance(false, false, target_id == 1 ? 4u : 58u);
+        } else {
+            require(player.event_index() == target + 1, "Missed no-driver measure delay");
+        }
+        require(player.skip_staff(draw) && skip_blackout && player.event_index() == script.staff.end &&
+            !player.staff_playing() && !player.skip_staff(draw) && verdicts == 0 && registrations == 0 && staff_songs == 1,
+            "Skip did not stop at the Staff blackout without replaying the song or entering Verdict");
+        advance(true, true);
+        require(verdicts == 1 && !player.skip_staff(draw) && registrations == 0, "Verdict did not start on the next step only");
+        if (!replay) {
+            for (unsigned frame = 0; frame < 3000; ++frame) advance(true, true);
+            const auto gate = player.event_index();
+            require(script.events.at(gate).kind == K::WaitKey && registrations == 0,
+                "A held confirmation passed the live Verdict gate after skipping");
+            for (unsigned frame = 0; frame < 8; ++frame) advance(false);
+            require(player.event_index() == gate && registrations == 0, "Release acknowledged the live Verdict");
+        }
+        for (unsigned frame = 0; frame < 3000 && !player.finished(); ++frame) advance(true);
+        require(player.finished() && staff_songs == 1 && verdicts == 1 && registrations == 1,
+            "Staff skip changed live confirmation or automatic replay progression");
+    }
 }
 
 void check_staff_playback(const EndingRun& run, bool replay) {
@@ -234,7 +338,7 @@ void check_staff_playback(const EndingRun& run, bool replay) {
         const auto staff_frame = held_staff_frames + released_staff_frames;
         // Begin Staff at normal speed, hold, release briefly, then hold
         // through the first verdict gate. Replay supplies its own gate.
-        const bool held = !playing_staff || (staff_frame >= 4 && (staff_frame < 60 || staff_frame >= 64));
+        const bool held = playing_staff && staff_frame >= 4 && (staff_frame < 60 || staff_frame >= 64);
         const bool at_gate = viewer.event_index() < script.events.size() &&
             script.events[viewer.event_index()].kind == K::WaitKey;
         if (at_gate && staff && !replay && !tested_gate) {
@@ -328,6 +432,49 @@ void check_replay_ending_speed(const EndingRun& run) {
     }
 }
 
+void check_live_verdict_speed(const EndingRun& run) {
+    const auto script = make_ending_script(run);
+    const auto run_verdict = [&](bool hold_z) {
+        EndingPlayer player(script);
+        std::vector<int> rows;
+        unsigned backdrops = 0, registrations = 0;
+        const auto sink = [&](const EndingDrawStep& step) {
+            if (step.kind == EndingDrawStep::Kind::VerdictMask)
+                rows.push_back(step.event.a * 3 + step.value);
+            if (step.kind == EndingDrawStep::Kind::Event) {
+                backdrops += step.event.kind == K::VerdictBackdrop;
+                registrations += step.event.kind == K::RegisterScore;
+            }
+        };
+        for (unsigned frame = 0; frame < 30000 && !player.staff_skip_available(); ++frame)
+            player.advance_display_frame({true, false, 58}, false, sink);
+        require(player.skip_staff(sink) && player.verdict_revealing(), "Missing Verdict after Staff");
+        unsigned frames = 0;
+        for (; frames < 5000 && player.verdict_revealing(); ++frames)
+            player.advance_display_frame({hold_z, hold_z, 4}, hold_z, sink);
+        require(backdrops == 1 && rows.size() == 27 && registrations == 0 &&
+            script.events.at(player.event_index()).kind == K::WaitKey, "Live Verdict dropped rows or missed confirmation");
+        const auto gate = player.event_index();
+        for (unsigned i = 0; i < 10; ++i) player.advance_display_frame({true, true, 4}, true, sink);
+        require(player.event_index() == gate && registrations == 0, "Held Z confirmed the live Verdict");
+        for (unsigned i = 0; i < 8; ++i) player.advance_display_frame({false, false, 4}, false, sink);
+        require(player.event_index() == gate && registrations == 0, "Release alone confirmed the live Verdict");
+        for (unsigned i = 0; i < 8; ++i) player.advance_display_frame({true, true, 4}, true, sink);
+        require(player.event_index() != gate, "New press did not confirm the live Verdict");
+        // The Extra unlock card, when present, has its own release/press gate.
+        for (unsigned i = 0; i < 1000 && !player.finished(); ++i) {
+            const bool down = i % 16 >= 8;
+            player.advance_display_frame({down, down, 4}, down, sink);
+        }
+        require(player.finished() && registrations == 1, "Live flow did not reach score registration exactly once");
+        return std::pair{frames, rows};
+    };
+    const auto [base_frames, base_rows] = run_verdict(false);
+    const auto [fast_frames, fast_rows] = run_verdict(true);
+    require(fast_rows == base_rows && fast_frames == (base_frames + 3) / 4,
+        "Live Verdict Z did not preserve draw order at four times the normal speed");
+}
+
 void check_replay_staff_audio_release() {
     EndingScript script;
     script.events={{K::WaitMeasure,{},5,100},{K::StaffVersion},{K::WaitMeasure,{},6,100},
@@ -358,18 +505,27 @@ int main(int argc, char** argv) {
         check_verdict_and_extra();
         check_staff_music_clock();
         check_replay_staff_audio_release();
+        check_live_verdict_speed({.extra_unlocked = true});
+        check_live_verdict_speed({.continues_used = 1});
         check_replay_ending_speed({.extra_unlocked = true});
         check_replay_ending_speed({.continues_used = 1});
         check_replay_ending_speed({.rank = 4, .extra_unlocked = true});
-        require(std::wstring_view(text::staff_fast_forward(Language::Japanese)) == L"Z長押し：4倍速" &&
-            std::wstring_view(text::staff_fast_forward(Language::English)) == L"Hold Z: 4× speed" &&
-            std::wstring_view(text::staff_fast_forward(Language::ChineseSimplified)) == L"按住 Z：4 倍速" &&
-            std::wstring_view(text::staff_fast_forward(Language::ChineseTraditional)) == L"按住 Z：4 倍速",
-            "Missing translated hold-Z hint");
+        check_staff_skip_tap();
+        require(std::wstring_view(text::staff_controls(Language::Japanese)) == L"Z長押し：演出加速　S短押し：スキップ" &&
+            std::wstring_view(text::staff_controls(Language::English)) == L"Hold Z: speed up animation | Tap S: skip staff" &&
+            std::wstring_view(text::staff_controls(Language::ChineseSimplified)) == L"按住 Z：加快动画　轻按 S：跳过职员表" &&
+            std::wstring_view(text::staff_controls(Language::ChineseTraditional)) == L"按住 Z：加快動畫　輕按 S：跳過製作名單" &&
+            std::wstring_view(text::replay_staff_controls(Language::English)) == L"Hold Z: 4× speed | Tap S: skip staff",
+            "Missing translated Staff hints or replay speed distinction");
         for (bool replay : {false, true}) {
             check_staff_playback({.extra_unlocked = true}, replay);
             check_staff_playback({.continues_used = 1}, replay);
             check_staff_playback({.rank = 4, .extra_unlocked = true}, replay);
+            for (bool with_music : {false, true}) {
+                check_staff_skip({}, replay, with_music);
+                check_staff_skip({.continues_used = 1}, replay, with_music);
+                check_staff_skip({.rank = 4, .extra_unlocked = true}, replay, with_music);
+            }
         }
         if (argc >= 2) {
             check_text(argv[1]);

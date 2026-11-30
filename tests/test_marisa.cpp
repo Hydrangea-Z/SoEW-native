@@ -358,5 +358,39 @@ int main(int argc,char **argv){try{
     }
     if(argc!=2)throw std::runtime_error("Expected original resources path");
     test_art(argv[1]);
+    // Attack 2 fires its last exposed shot before the timer resets. A shielded
+    // attack continues to 510; legacy rules retain that duration in both cases.
+    for(const bool corrected:{false,true})for(const bool shielded:{false,true}){
+        using Core=soew::MarisaCore;
+        Core boss;boss.phase=Core::Phase::ExpandingOrbs;boss.phase_frame=269;
+        boss.orbs[0].active=shielded;
+        unsigned shots=0;
+        Core::Hooks h;h.bullet=[&](const auto &r){++shots;check(r.speed==60,"exposed spiral speed");};
+        const Core::Player player{-1000,-1000,80,208,3,corrected};
+        boss.update(h,player);
+        check(boss.phase==Core::Phase::ExpandingOrbs&&boss.phase_frame==270,"spiral stays active at 270");
+        boss.update(h,player);
+        check(shots==(shielded?0u:2u),"exposed spiral emits at 270 and 271");
+        if(corrected&&!shielded)check(boss.phase==Core::Phase::AttackWait&&boss.phase_frame==0&&boss.pattern==128,"stock exposed spiral ends after 270");
+        else {
+            check(boss.phase==Core::Phase::ExpandingOrbs&&boss.phase_frame==271,"shielded or legacy spiral keeps its timer");
+            boss.phase_frame=509;boss.update(h,player);
+            check(boss.phase==Core::Phase::AttackWait&&boss.phase_frame==0,"spiral fallback ends at 510");
+        }
+    }
+    // First battle frames: stage-local clock, not the phase/animation clock.
+    for(const bool reduced:{false,true})for(const bool corrected:{false,true}){
+        using Scene=soew::EncounterScene;
+        auto s=Scene::load(argv[1],3,0,3,2,0);
+        s.enable_preboss();s.runtime.scroll.done=true;s.preboss_started=true;s.bind_marisa_battle();
+        s.reduced_effects=reduced;s.marisa_star_rules=corrected;
+        s.ticks=8961;s.runtime.ticks=8961;s.runtime.random.cursor=255;
+        s.tick(0);
+        check(s.runtime.random.cursor==(corrected?0:255),"Marisa background uses one ring position on odd stage frame");
+        s.tick(0);
+        check(s.runtime.random.cursor==(corrected?0:255),"Marisa background skips even stage frame");
+        s.tick(0);
+        check(s.runtime.random.cursor==(corrected?1:255),"Marisa background resumes on the next odd stage frame");
+    }
     std::cout<<"Marisa combat, retirement and orb presentation passed\n";return 0;
 }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

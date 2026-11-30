@@ -10,7 +10,19 @@ namespace soew {
 // All run-affecting launch options live here. The host attaches audio output
 // and owns rendering, keyboard synthesis, focus, and fixed-clock scheduling.
 inline EncounterScene load_replay_scene(const std::filesystem::path &root,const NativeReplayConfig &c,Language language=Language::Japanese){
+    const bool fidelity=native_replay_detail::fidelity_story_revision(c.rules_revision);
+    if(fidelity){
+        language=c.english?Language::English:Language::Japanese;
+        if(c.english&&!has_locale_assets(root))throw std::runtime_error("English Story replay requires prepared English dialogue assets");
+    }
     auto s=EncounterScene::load(root,c.stage,c.shot,c.rank,c.lives,c.bombs,language);
+    s.fidelity_rules=fidelity;
+    s.sigma_commit_clear_frame=c.extra&&c.rules_revision==native_replay_detail::extra_sigma_commit_rules_revision;
+    s.mima_defeat_order=c.rules_revision==native_replay_detail::mima_defeat_rules_revision;
+    s.mima_orb_rules=s.mima_defeat_order||c.rules_revision==native_replay_detail::mima_orb_rules_revision;
+    s.marisa_star_rules=s.mima_orb_rules||c.rules_revision==native_replay_detail::marisa_star_rules_revision;
+    s.stones_rules=s.marisa_star_rules||c.rules_revision==native_replay_detail::stones_rules_revision;
+    s.rika_score_order=native_replay_detail::needs_current_story_format(c.rules_revision);
     if(c.extra)s.enable_extra();
     if(c.stage4_trial){
         if(c.stage!=3)throw std::runtime_error("Stage 4 trial requires Stage 4");
@@ -122,6 +134,19 @@ inline std::uint64_t replay_state_digest(const EncounterScene &s){
     }
     h.add(s.stage5_result.has_value());
     if(s.stage5_result){const auto &a=*s.stage5_result;h.fields(a.enter_form2,a.ending,a.good_ending,a.bonus);}
+    if(s.fidelity_rules){
+        const auto &w=s.road_weather;
+        h.fields(s.mima_defeat_order?native_replay_detail::mima_defeat_rules_revision:
+            s.mima_orb_rules?native_replay_detail::mima_orb_rules_revision:
+            s.marisa_star_rules?native_replay_detail::marisa_star_rules_revision:
+            s.stones_rules?native_replay_detail::stones_rules_revision:
+            s.rika_score_order?native_replay_detail::rika_score_rules_revision:native_replay_detail::story_rules_revision,s.language,s.reduced_effects,
+            w.stage1_counter,w.stage2_counter,w.lightning_frame,w.lightning_next);
+        for(const auto &slot:w.slots)h.fields(slot.flag,slot.left,slot.top,slot.speed);
+        if(s.rika_score_order)h.add(s.rika_score_update_pending);
+        if(s.mima_defeat_order)h.add(s.mima_frame_suspended);
+    }
+    if(s.sigma_commit_clear_frame)h.add(native_replay_detail::extra_sigma_commit_rules_revision);
     return h.value;
 }
 

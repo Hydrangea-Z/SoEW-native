@@ -52,7 +52,8 @@ template<class Scene> struct TitleDemoRun {
 
 using TitleDemoVerify=void (*)(const TitleDemoSpec &,std::span<const std::byte>);
 inline TitleDemoRun<EncounterScene> load_title_demo(const std::filesystem::path &root,const TitleDemoSpec &spec,
-                                                   Language language=Language::Japanese,TitleDemoVerify verify=nullptr){
+                                                   Language language=Language::Japanese,TitleDemoVerify verify=nullptr,
+                                                   bool fidelity_trial=false){
     std::ifstream file(root/spec.filename,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error(std::string("Missing title demo: ")+spec.filename);
     if(file.tellg()!=std::streamoff(title_demo_file_bytes))throw std::runtime_error("Invalid title demo recording size");
@@ -68,6 +69,9 @@ inline TitleDemoRun<EncounterScene> load_title_demo(const std::filesystem::path 
     auto scene=std::make_unique<EncounterScene>(EncounterScene::load(root,spec.stage,spec.shot,1,2,3,language));
     auto &s=*scene;
     s.combat_enabled=s.survival_enabled=s.pickup_enabled=s.transitions_enabled=true;
+    // Only the Stage 2 attract run shares the trial weather model; the demo
+    // still has its own fixed resident count, independent of title/Story.
+    s.fidelity_rules=fidelity_trial&&spec.number==3&&spec.stage==1;
     s.resident_frame=18;
     s.enable_effects(18);
     s.enable_bombing();
@@ -81,6 +85,11 @@ inline TitleDemoRun<EncounterScene> load_title_demo(const std::filesystem::path 
     return {std::move(scene),std::move(recording)};
 }
 
+struct TitleDemoScoreSample {
+    std::uint32_t score;
+    bool published;
+};
+
 struct TickTitleDemoScene {
     static void check(const EncounterScene &s){
         if(s.runtime.blocked)throw std::runtime_error("Title demo blocked: "+s.runtime.blocked->result.reason);
@@ -93,12 +102,13 @@ struct TickTitleDemoScene {
            s.practice_completed||s.mima_delay||s.extra_settlement.phase!=ExtraSettlement::Phase::Inactive)
             throw std::runtime_error("Title demo left the verified gameplay phase");
     }
-    void operator()(EncounterScene &s,std::uint16_t input,unsigned index)const{
+    TitleDemoScoreSample operator()(EncounterScene &s,std::uint16_t input,unsigned index)const{
         check(s);
         if(s.ticks!=index)throw std::runtime_error("Title demo gameplay clock desynchronized");
         s.tick(input,false,false);
         check(s);
         if(s.ticks!=index+1)throw std::runtime_error("Title demo gameplay tick did not advance");
+        return {s.score_core.score,s.score_core.transferred!=0};
     }
 };
 
@@ -118,6 +128,7 @@ public:
     const TitleDemoSpec *current()const{return current_;}
     const TitleDemoSpec &next()const{return title_demos[next_];}
     unsigned played_ticks()const{return played_;}
+    std::uint32_t hud_score()const{return hud_score_;}
     const std::string &error()const{return error_;}
     Scene *scene(){return scene_.get();}
     const Scene *scene()const{return scene_.get();}
@@ -149,14 +160,19 @@ public:
                 if(!run.scene)throw std::runtime_error("Title demo scene unavailable");
                 recording_=std::move(run.recording);
                 scene_=std::move(run.scene);
+                hud_score_=0;
                 // The host can attach audio before the first simulation tick.
                 phase_=Phase::Play;
                 break;
             }
-            case Phase::Play:
-                Step{}(*scene_,recording_[played_],played_);
+            case Phase::Play:{
+                const auto sample=Step{}(*scene_,recording_[played_],played_);
+                // DEMO1's verified Miss commits the pending score without
+                // redrawing the HUD. The next score transfer republishes it.
+                if(current_->number!=1||sample.published)hud_score_=sample.score;
                 if(++played_==title_demo_play_ticks)finish(Outcome::Natural);
                 break;
+            }
             case Phase::Score:
                 if(!real_input)score_can_dismiss_=true;
                 if((real_input&&score_can_dismiss_)||!--score_left_)phase_=Phase::Rearm;
@@ -190,6 +206,7 @@ private:
     std::size_t next_=0;
     const TitleDemoSpec *current_=nullptr;
     unsigned idle_=0,played_=0,score_left_=0;
+    std::uint32_t hud_score_=0;
     bool score_can_dismiss_=false;
     std::string error_;
     std::unique_ptr<Scene> scene_;

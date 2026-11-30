@@ -72,10 +72,14 @@ need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
   left/right value editing.
 * MIDI (TinySoundFont) or FM (98fmplayer through libth03) audio.
 
-This is a reimplementation, not a binary patch. The gameplay is based on the
-PC-98 code, but the port has not been verified frame for frame. The Windows
-scheduler, RNG initialization, and some rendering and gameplay edge cases
-still differ from the original.
+This is a reimplementation, not a binary patch. With matched inputs and test
+conditions, the default Story rules (revision 7) passed per-tick checks
+of sampled gameplay state on one no-Continue route through Stages 1–5. That
+comparison isolated the original's cross-stage autofire carryover and used
+matched protection on part of the route. Extra's revision 8 passed the same
+kind of comparison on one route for each shot type (53,664 gameplay ticks in
+total). These checks do not establish pixel-for-pixel parity or cover every
+route. Existing recordings retain the rules they were recorded with.
 
 ## Credits
 
@@ -85,6 +89,12 @@ Thanks to Christian Azinn for [th98port (libth03)](https://github.com/christiana
 which this port uses for asset decoding and FM playback. His TH02 Practice Patch
 was the reference for the chapter start points. [ReC98](https://github.com/nmlgc/ReC98)
 was the main reference for the original gameplay code.
+
+Thanks to [IxinorTyan](https://github.com/IxinorTyan) for identifying missing
+or inaccurate background effects in the
+[SoEW Native fork](https://github.com/IxinorTyan/SoEW-native-upstream/tree/soew-native-updates).
+The Windows port adapts the source-backed parts without taking the fork's
+render interpolation or changing replay RNG consumption.
 
 ## Build and test notes
 

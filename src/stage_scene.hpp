@@ -77,13 +77,15 @@ public:
         if(scroll.take_progress_event())encounter_observer.dispatch(script,scroll.progress,false,[&](const auto &){++observed_requests;return false;});
         player.tick(input);scroll.finish_tick(static_cast<unsigned>(background.map.size()));++ticks;
     }
-    void render(std::span<std::uint32_t> pixels,bool draw_player=true,bool stage4_overlay=false)const{
+    void render(std::span<std::uint32_t> pixels,bool draw_player=true,bool stage4_overlay=false,
+                const decltype(StageBackground::palette) *palette_override=nullptr)const{
+        const auto &palette=palette_override?*palette_override:background.palette;
         if(pixels.size()!=640*400)throw std::runtime_error("Scene buffer must be640x400");
         std::fill(pixels.begin(),pixels.end(),0u);
         // Initial map row0 is bottom/top368, row22 top16 (tile.cpp:285..294).
         // Source map continues upward while screen terrain moves down. Last
         // undisplayable tile step is excluded by scroll.display_pixels.
-        for(int y=16;y<384;++y)for(int x=32;x<416;++x){const unsigned row=(383-unsigned(y)+scroll.display_pixels)/16,col=unsigned((x-32)/16);const auto section=background.map.at(row/8);const auto tile=background.sections.at((section*8+row%8)*24+col);const auto local_y=unsigned((y-int(scroll.display_pixels%16)+16)%16);auto index=background.tiles.at(tile)[local_y*16+unsigned((x-32)%16)];if(stage4_overlay&&x>=176&&x<272&&y>=152&&y<248)index=background.stage4_overlay_color(index,unsigned(x-176),unsigned(y-152));const auto c=background.palette[index];pixels[y*640+x]=(std::uint32_t(c[0])<<16)|(std::uint32_t(c[1])<<8)|c[2];}
+        for(int y=16;y<384;++y)for(int x=32;x<416;++x){const unsigned row=(383-unsigned(y)+scroll.display_pixels)/16,col=unsigned((x-32)/16);const auto section=background.map.at(row/8);const auto tile=background.sections.at((section*8+row%8)*24+col);const auto local_y=unsigned((y-int(scroll.display_pixels%16)+16)%16);auto index=background.tiles.at(tile)[local_y*16+unsigned((x-32)%16)];if(stage4_overlay&&x>=176&&x<272&&y>=152&&y<248)index=background.stage4_overlay_color(index,unsigned(x-176),unsigned(y-152));const auto c=palette[index];pixels[y*640+x]=(std::uint32_t(c[0])<<16)|(std::uint32_t(c[1])<<8)|c[2];}
         if(!draw_player)return;
         const unsigned glyph_id=player.pose==PlayerMotion::LeanLeft?2:player.pose==PlayerMotion::LeanRight?3:0;
         const auto &glyph=player_art.glyphs.at(glyph_id);const auto *bitmap=std::get_if<th03::assets::PlanarBitmap4>(&glyph.pixels);if(!bitmap)throw std::runtime_error("Player glyph is not planar");

@@ -845,6 +845,28 @@ struct TitleDemoHost {
     std::optional<Run> ready_scene;
     AudioPreview::Prepared title_pcm;
 };
+#ifdef SOEW_ENDING_FIXTURE
+struct EndingFixture {
+    soew::EndingBranch branch=soew::EndingBranch::Good;
+    bool replay=false,baseline=false,from_story=false;
+    int music=0;
+    ULONGLONG started=0;
+    unsigned batch=0;
+    std::size_t last_cursor=std::size_t(-1);
+    std::optional<unsigned> last_measure;
+    bool last_fallback=false;
+    std::uint64_t last_frames=0;
+    std::ofstream log;
+
+    template<class... Args> void trace(std::string_view event,const Args&... fields) {
+        std::ostringstream line;
+        line<<"ending_fixture ms="<<(GetTickCount64()-started)<<" batch="<<batch<<" event="<<event;
+        (line<<...<<fields)<<'\n';
+        if(log.is_open())log<<line.str()<<std::flush;
+        else std::cout<<line.str()<<std::flush;
+    }
+};
+#endif
 struct App {
     RetryHostProbe retry_probe;
     std::array<Frame, 3> frames;
@@ -917,6 +939,10 @@ struct App {
     std::optional<soew::NativeReplay> replay_pending;
     bool replay_recording=true,replay_return_browser=false;
     soew::StaffMusicClock staff_music;
+    soew::StaffSkipTap staff_skip;
+#ifdef SOEW_ENDING_FIXTURE
+    std::optional<EndingFixture> ending_fixture;
+#endif
     bool staff_song_started=false;
     ULONGLONG staff_music_poll=0;
     std::uint64_t staff_song_generation=0;
@@ -928,6 +954,15 @@ struct App {
     bool run_entry_stage4_trial=false;
     std::string settings_warning;
     fs::path evidence_dir;
+    struct FidelityTitle {
+        PresentationClock clock;
+        std::uint32_t resident=0;
+        std::optional<std::uint32_t> story_seed;
+        std::optional<soew::NativeReplayConfig> live_story;
+        bool menu_loop=false;
+    };
+    std::optional<FidelityTitle> fidelity;
+    bool fidelity_trial=false;
     PresentationClock stage_clock; // host test cadence, NOT verified original scheduler
     AudioPreview audio;
     std::array<std::vector<std::byte>,15> songs,midi_songs;
@@ -1081,6 +1116,16 @@ bool title_demo_idle_screen(const App &app){
         !app.practice_visible&&!app.practice_builder&&!app.practice_load&&!app.practice_audio_load&&
         !app.replay_menu.active()&&!app.replay_seek&&!app.gameplay_audio_load;
 }
+bool fidelity_title_screen(const App &app){
+    return app.menu_visible&&!app.opening.active&&!app.menu.music_room&&!app.menu.shot_screen&&!app.scores_visible&&
+        !app.stage_scene&&!app.ending_player&&app.score_review==App::ScoreReview::None&&!app.score_release&&
+        !app.practice_visible&&!app.practice_builder&&!app.practice_load&&!app.practice_audio_load&&
+        !app.replay_playback&&!app.replay_menu.active()&&!app.replay_seek;
+}
+void inherit_story_resident(App &app){
+    if(app.fidelity&&app.fidelity->live_story&&app.stage_scene&&!app.replay_playback&&!app.practice_session)
+        app.fidelity->resident=app.stage_scene->resident_frame;
+}
 TitleDemoHost::Run no_title_demo_scene(const soew::TitleDemoSpec &){throw std::logic_error("Title demo loaded out of order");}
 void verify_title_demo_recording(const soew::TitleDemoSpec &spec,std::span<const std::byte> bytes){
     constexpr std::array<std::string_view,3> hashes={
@@ -1218,11 +1263,12 @@ bool advance_title_demo(HWND hwnd,App &app,std::uint64_t now){
                 const auto root=app.assets_root;
                 const auto spec=*demo.controller.current();
                 const auto language=soew::simulation_language(app.menu.language);
+                const bool fidelity_trial=app.fidelity.has_value();
                 demo.cancel=std::make_shared<std::atomic_bool>(false);
                 const auto cancel=demo.cancel;
-                demo.stage_load.emplace(std::async(std::launch::async,[root,spec,language,cancel]{
+                demo.stage_load.emplace(std::async(std::launch::async,[root,spec,language,cancel,fidelity_trial]{
                     if(cancel->load(std::memory_order_relaxed))return TitleDemoHost::Run{};
-                    return soew::load_title_demo(root,spec,language,verify_title_demo_recording);
+                    return soew::load_title_demo(root,spec,language,verify_title_demo_recording,fidelity_trial);
                 }));
             }
             if(ready(demo.stage_load)){
@@ -1335,7 +1381,7 @@ void arm_stage_intro(App &app,bool authentic_entry){
     // Synthetic smoke calls step the scene directly, not via the host timer.
     app.stage_intro.arm(GetTickCount64(),authentic_entry&&!app.smoke&&app.menu.stage_intro&&app.stage_intro_art.has_value());
 }
-void launch_stage(App &app,int id,bool stage4_trial=false){
+void launch_stage(App &app,int id,bool stage4_trial=false,bool restart=false){
     app.death_presented=false;app.score_review=App::ScoreReview::None;app.pending_score.reset();
     app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
     app.dialogue_hold.clear();
@@ -1348,8 +1394,26 @@ void launch_stage(App &app,int id,bool stage4_trial=false){
     const bool extra=id==5&&(app.extra_trial||app.extra_candidate||(app.replay_playback&&app.replay_playback->config.extra));
     if(id==5&&!extra&&!app.smoke&&app.gameplay_audio_enabled)throw std::runtime_error("Extra is not enabled in this build mode");
     if(extra&&!app.extra_trial&&!app.replay_playback&&(!app.menu.extra_mode||!app.menu.unlocked))throw std::runtime_error("Extra is locked");
-    const soew::NativeReplayConfig config=app.replay_playback?app.replay_playback->config:soew::NativeReplayConfig{1234,id,rules.shot,rules.rank,rules.lives,rules.bombs,app.menu.music,app.menu.reduced,app.menu.autofire,stage4_trial,id==4&&app.stage5_trial,app.stage5_mainline,extra};
-    app.stage_scene=soew::load_replay_scene(app.assets_root,config,soew::simulation_language(app.menu.language));
+    auto config=app.replay_playback?app.replay_playback->config:soew::NativeReplayConfig{1234,id,rules.shot,rules.rank,rules.lives,rules.bombs,app.menu.music,app.menu.reduced,app.menu.autofire,stage4_trial,id==4&&app.stage5_trial,app.stage5_mainline,extra};
+    if(extra&&!app.replay_playback)config.rules_revision=soew::native_replay_detail::extra_sigma_commit_rules_revision;
+    const auto language=soew::simulation_language(app.menu.language);
+    const bool fidelity_story=app.fidelity&&!app.replay_playback&&id==0&&!stage4_trial&&!app.stage5_trial&&!extra;
+    if(fidelity_story){
+        auto &title=*app.fidelity;
+        if(restart&&title.live_story)config=*title.live_story;
+        else {
+            config.seed=title.story_seed.value_or(title.resident);
+            config.stage5_mainline=true;
+            config.rules_revision=soew::native_replay_detail::mima_defeat_rules_revision;
+            // Legacy flat asset sets have no selectable simulation transcript.
+            config.english=language==soew::Language::English&&soew::has_locale_assets(app.assets_root);
+        }
+    }
+    app.stage_scene=soew::load_replay_scene(app.assets_root,config,language);
+    if(fidelity_story){
+        app.fidelity->live_story=config;
+        app.fidelity->story_seed.reset();
+    }
     arm_stage_intro(app,(id==0||id==5)&&!stage4_trial&&!app.stage5_trial&&!app.extra_trial);
     app.replay_session.emplace(config,app.replay_playback&&!app.replay_playback->summary);
     app.stage_scene->sound.enabled=app.menu.music!=0&&!app.effect_bank.empty();
@@ -1366,6 +1430,11 @@ void launch_stage(App &app,int id,bool stage4_trial=false){
 void return_to_title(App &app){
     app.stage_intro.cancel();
     app.mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);
+    inherit_story_resident(app);
+    if(app.fidelity){
+        app.fidelity->live_story.reset();app.fidelity->story_seed.reset();
+        app.fidelity->clock.reset(GetTickCount64());
+    }
     stop_gameplay_bgm(app);app.stage_scene.reset();app.ending_player.reset();app.ending_surface.reset();
     app.pending_score.reset();app.score_review=App::ScoreReview::None;app.score_release=false;app.run_pause_menu=false;
     app.recorder.reset();app.replay_playback.reset();app.replay_cursor=0;app.replay_session.reset();app.replay_seek.reset();
@@ -1689,6 +1758,7 @@ void refresh_extra_unlock(App &app){
     }
     app.menu.unlocked=status.unlocked;app.menu.cleared_main=status.main;app.menu.cleared_extra=status.extra;
 }
+void start_ending(App &app,const soew::EndingRun &run,const soew::NativeScoreEntry &entry);
 void start_stage5_ending(App &app){
     const auto &s=*app.stage_scene;
     auto run=soew::EndingRun{};
@@ -1708,6 +1778,10 @@ void start_stage5_ending(App &app){
         if(app.extra_candidate)refresh_extra_unlock(app);
     }
     run.extra_unlocked=extra?cleared&&(app.menu.unlocked||app.extra_trial):app.menu.unlocked;
+    start_ending(app,run,entry);
+    app.notice=extra?(cleared?app.tr(L"エキストラクリア",L"Extra clear",L"额外关卡已通关",L"額外關卡已通關"):app.tr(L"エキストラ：ゲームオーバー",L"Extra game over",L"额外关卡：游戏结束",L"額外關卡：遊戲結束")):app.tr(L"５面のエンディング",L"Stage 5 ending",L"第 5 关结局",L"第 5 關結局");
+}
+void start_ending(App &app,const soew::EndingRun &run,const soew::NativeScoreEntry &entry){
     soew::EndingSurfaceHooks hooks;
     const auto language=app.menu.language;
     hooks.read_asset=[&app,language](std::string_view name){
@@ -1735,6 +1809,12 @@ void start_stage5_ending(App &app){
                 app.staff_music_poll=0;
                 app.staff_music={};
             }
+#ifdef SOEW_ENDING_FIXTURE
+            if(app.ending_fixture)app.ending_fixture->trace("song"," asset=",name," mode=",app.menu.music,
+                " playing_track=",app.playing_track," active=",app.audio.active()," wave_devices=",waveOutGetNumDevs(),
+                " generation=",app.audio.playback_generation()," requested_measure=",app.audio.requested_measure(),
+                " positioned_ticks=",app.audio.positioned_ticks()," song_fnv=",app.audio.song_hash()," pcm_fnv=",app.audio.pcm_hash());
+#endif
             return;
         }
         throw std::runtime_error("Unknown ending song");
@@ -1745,9 +1825,24 @@ void start_stage5_ending(App &app){
     app.staff_song_started=false;
     app.staff_music_poll=0;
     app.staff_music={};
+    app.staff_skip.reset((GetAsyncKeyState('S')&0x8000)!=0);
     auto script=soew::make_ending_script(run);
+#ifdef SOEW_ENDING_FIXTURE
+    if(app.ending_fixture&&!app.ending_fixture->from_story&&script.staff.begin!=script.staff.end){
+        using K=soew::EndingEventKind;
+        const bool bad=script.branch==soew::EndingBranch::Bad;
+        std::vector<soew::EndingEvent> lead_in{
+            {K::LoadFont,"MIKOFT.BFT"},{K::LoadFont,"ENDFT.BFT"},{K::LoadText,"END3.TXT"},
+            {K::LoadPicture,bad?"ED02.PI":"ED05.PI",1},{K::ShowQuarter,{},bad?1:0,160},
+            {K::SetTone,{},200},{K::WaitFrames,{},120}};
+        const auto prefix=lead_in.size(),removed=script.staff.begin;
+        lead_in.insert(lead_in.end(),script.events.begin()+removed,script.events.end());
+        script.events=std::move(lead_in);
+        script.staff={prefix,script.staff.end-removed+prefix};
+    }
+#endif
+    inherit_story_resident(app); // Preserve it before switching to ending-only presentation.
     stop_gameplay_bgm(app);app.ending_surface.emplace(std::move(hooks),language);app.ending_player.emplace(std::move(script));app.stage_scene.reset();app.z_input.clear();
-    app.notice=extra?(cleared?app.tr(L"エキストラクリア",L"Extra clear",L"额外关卡已通关",L"額外關卡已通關"):app.tr(L"エキストラ：ゲームオーバー",L"Extra game over",L"额外关卡：游戏结束",L"額外關卡：遊戲結束")):app.tr(L"５面のエンディング",L"Stage 5 ending",L"第 5 关结局",L"第 5 關結局");
 }
 void apply_next_stage(App &app){
     if(!app.stage_scene||app.stage_scene->transition.phase!=soew::StageTransition::Phase::Ready||!app.stage_scene->transition_error.empty())return;
@@ -1877,7 +1972,8 @@ bool set_fullscreen(HWND hwnd,App &app,bool enabled){
 }
 void caption(HWND hwnd, const App &app) {
     const auto lang=app.menu.language;
-    const wchar_t* mode=app.extra_trial?app.tr(L"エキストラ試遊版（保存なし）",L"Extra trial (no save)",L"额外关卡试玩（不保存）",L"額外關卡試玩（不儲存）"):
+    const wchar_t* mode=app.fidelity_trial?app.tr(L"原作挙動テスト版（本編のみ）",L"Fidelity trial (Story only)",L"原版行为测试（仅本篇）",L"原版行為測試（僅本篇）"):
+        app.extra_trial?app.tr(L"エキストラ試遊版（保存なし）",L"Extra trial (no save)",L"额外关卡试玩（不保存）",L"額外關卡試玩（不儲存）"):
         app.stage5_trial?app.tr(L"５面試遊版",L"Stage 5 trial",L"第 5 关试玩",L"第 5 關試玩"):app.stage4_trial?app.tr(L"４面互換試遊版",L"Stage 4 compatibility trial",L"第 4 关兼容性试玩",L"第 4 關相容性試玩"):L"";
     auto title=std::wstring(app.tr(L"東方封魔録",L"Story of Eastern Wonderland",L"东方封魔录",L"東方封魔錄"));
     if(*mode)title+=L" | "+std::wstring(mode);
@@ -1886,7 +1982,49 @@ void caption(HWND hwnd, const App &app) {
     if(!app.settings_warning.empty())title+=L" | "+soew::settings_warning_text(lang,app.settings_warning);
     title+=app.tr(L" | F2：画面比率　F8：リプレイ",L" | F2: aspect   F8: Open Replay",L" | F2：画面比例  F8：打开录像",L" | F2：畫面比例  F8：開啟錄影");
     if(app.legacy_content)title+=L" | "+std::wstring(soew::text::legacy_content(lang));
+#ifdef SOEW_ENDING_FIXTURE
+    if(app.ending_fixture)title=L"SoEW Ending Fixture | "+title;
+#endif
     SetWindowTextW(hwnd,title.c_str());
+}
+#ifdef SOEW_ENDING_FIXTURE
+void trace_ending_fixture_state(HWND hwnd,App &app,std::optional<unsigned> measure){
+    if(!app.ending_fixture)return;
+    auto &fixture=*app.ending_fixture;
+    const auto &player=*app.ending_player;
+    const auto cursor=player.event_index();
+    const auto &script=player.script();
+    const bool at_event=cursor<script.events.size();
+    const auto kind=at_event?script.events[cursor].kind:soew::EndingEventKind::SetTone;
+    const auto frames=app.audio.completed_frames();
+    const auto completed_measure=app.audio.completed_measure();
+    if(cursor!=fixture.last_cursor||measure!=fixture.last_measure||app.staff_music.fallback!=fixture.last_fallback||
+       (frames>fixture.last_frames&&frames-fixture.last_frames>=24000)){
+        const auto label=!at_event?"finished":kind==soew::EndingEventKind::WaitMeasure?"wait_measure":
+            kind==soew::EndingEventKind::WaitKey?"wait_key":kind==soew::EndingEventKind::Fade?"fade":
+            kind==soew::EndingEventKind::SlideToStaff?"slide":kind==soew::EndingEventKind::StaffRotate?"rotate":"other";
+        fixture.trace("state"," cursor=",cursor," phase=",label," arg=",at_event?script.events[cursor].a:0,
+            " staff=",player.staff_playing()," available=",player.staff_skip_available(),
+            " foreground=",GetForegroundWindow()==hwnd," focus=",app.focused," resized=",app.resizing,
+            " minimized=",app.minimized," measure=",measure?int(*measure):-1,
+            " completed_measure=",completed_measure?int(*completed_measure):-1," completed_frames=",frames,
+            " generation=",app.audio.playback_generation()," active=",app.audio.active()," fallback=",app.staff_music.fallback,
+            " z_held=",(GetAsyncKeyState('Z')&0x8000)!=0);
+        fixture.last_cursor=cursor;fixture.last_measure=measure;fixture.last_fallback=app.staff_music.fallback;fixture.last_frames=frames;
+    }
+}
+#endif
+bool staff_skip_available(HWND hwnd,const App &app){
+#ifdef SOEW_ENDING_FIXTURE
+    if(app.ending_fixture&&app.ending_fixture->baseline)return false;
+#endif
+    return app.ending_player&&app.staff_song_started&&app.ending_player->staff_skip_available()&&
+        app.focused&&GetForegroundWindow()==hwnd&&!app.minimized&&!app.resizing&&IsWindowEnabled(hwnd)&&
+        !app.replay_menu.active()&&app.score_review==App::ScoreReview::None;
+}
+bool staff_skip_modified(){
+    for(int key:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN})if(GetKeyState(key)&0x8000)return true;
+    return false;
 }
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     auto *app = reinterpret_cast<App *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1895,11 +2033,64 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
     if(!app) return DefWindowProcW(hwnd, message, w, l);
+#ifdef SOEW_ENDING_FIXTURE
+    if(app->ending_fixture&&app->ending_player){
+        auto &fixture=*app->ending_fixture;
+        const auto cursor=app->ending_player->event_index();
+        switch(message){
+        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+            if(w=='S'||w=='Z'||w==VK_RETURN||w==VK_ESCAPE)
+                fixture.trace("key"," vk=",w," down=",message==WM_KEYDOWN||message==WM_SYSKEYDOWN,
+                    " repeat=",message==WM_KEYDOWN&&((l&(1LL<<30))!=0)," modified=",staff_skip_modified(),
+                    " available=",staff_skip_available(hwnd,*app)," cursor=",cursor);
+            break;
+        case WM_KILLFOCUS: case WM_SETFOCUS: case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE: case WM_SIZE:
+            if(message==WM_SIZE&&app->minimized==(w==SIZE_MINIMIZED))break;
+            fixture.trace("window"," message=",message," wparam=",w," foreground=",GetForegroundWindow()==hwnd,
+                " s_held=",(GetAsyncKeyState('S')&0x8000)!=0," cursor=",cursor);
+            break;
+        }
+    }
+#endif
+    if(app->fidelity){
+        switch(message){
+        case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+            app->fidelity->menu_loop=message==WM_ENTERMENULOOP;
+            [[fallthrough]];
+        case WM_ACTIVATE: case WM_KILLFOCUS: case WM_SETFOCUS:
+        case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE: case WM_POWERBROADCAST:
+            app->fidelity->clock.reset(GetTickCount64());
+            break;
+        case WM_SIZE:
+            if(app->minimized!=(w==SIZE_MINIMIZED))app->fidelity->clock.reset(GetTickCount64());
+            break;
+        }
+    }
+    if(app->ending_player){
+        switch(message){
+        case WM_ACTIVATE: case WM_KILLFOCUS: case WM_SETFOCUS: case WM_ENABLE:
+        case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE: case WM_ENTERMENULOOP: case WM_EXITMENULOOP:
+            app->staff_skip.reset((GetAsyncKeyState('S')&0x8000)!=0);
+            break;
+        case WM_SIZE:
+            if(app->minimized!=(w==SIZE_MINIMIZED))app->staff_skip.reset((GetAsyncKeyState('S')&0x8000)!=0);
+            break;
+        case WM_SYSKEYDOWN: case WM_KEYDOWN:
+            if(w==VK_SHIFT||w==VK_CONTROL||w==VK_MENU||w==VK_LWIN||w==VK_RWIN)app->staff_skip.cancel_press();
+            if(w=='S'&&message==WM_SYSKEYDOWN)app->staff_skip.cancel_press();
+            break;
+        }
+    }
     switch(message) {
     case WM_SYSKEYDOWN:
         title_demo_activity(*app);
         break; // Preserve the system menu and OS shortcuts.
     case WM_SYSKEYUP: case WM_KEYUP:
+        if(app->ending_player&&w=='S'){
+            app->staff_skip.release(message==WM_KEYUP&&staff_skip_available(hwnd,*app),staff_skip_modified(),
+                static_cast<std::uint32_t>(GetMessageTime()));
+            if(message==WM_KEYUP)return 0;
+        }
         if(app->title_demo&&w<256&&app->title_demo->consumed_keys.test(w)){
             app->title_demo->consumed_keys.reset(w);
             release_title_demo_menu(*app,title_demo_foreground(hwnd,*app),GetTickCount64());
@@ -2047,6 +2238,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             if(w==VK_ESCAPE&&!repeat){app->practice_escape=true;app->pause_choice=0;app->practice_choice=0;app->practice_menu.allowed=false;app->stage_scene->paused=true;app->z_input.clear();app->audio.pause(true);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
         }
         if(app->ending_player){
+            if(w=='S')app->staff_skip.press(staff_skip_available(hwnd,*app),staff_skip_modified(),repeat,
+                static_cast<std::uint32_t>(GetMessageTime()));
             if(app->replay_playback&&!repeat&&(w==VK_ESCAPE||w=='Q')){exit_replay_playback(*app,app->tr(L"リプレイを停止しました",L"Replay stopped",L"已停止录像回放",L"已停止錄影重播"));caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
             return 0;
         }
@@ -2065,7 +2258,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     app->run_pause_menu=false;app->stage_scene->paused=false;
                     app->stage_entry_release=true;app->z_input.clear();app->stage_clock.reset(GetTickCount64());
                 }else if(action==1&&!app->replay_playback){
-                    try{launch_stage(*app,app->run_entry_stage,app->run_entry_stage4_trial);}
+                    try{launch_stage(*app,app->run_entry_stage,app->run_entry_stage4_trial,true);}
                     catch(const std::exception &error){return_to_title(*app);std::cerr<<"Restart failed: "<<error.what()<<'\n';app->notice=app->tr(L"やり直せませんでした",L"Could not restart",L"无法重新开始",L"無法重新開始");}
                 }else if(action==2&&app->recorder&&app->recorder->can_save()){
                     begin_replay_save(*app,soew::ReplaySaveOrigin::Pause);
@@ -2143,6 +2336,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const auto previous_settings=soew::Settings::from(app->menu);
                 const bool reset_options=was_options&&was_allowed&&(input&Menu::confirm)&&app->menu.option()==Menu::Option::Reset;
                 const int action=app->menu.update(input);
+                if(app->fidelity&&was_shots!=app->menu.shot_screen){
+                    auto &title=*app->fidelity;
+                    title.clock.reset(GetTickCount64());
+                    // START leaves the outer title loop before its increment.
+                    // Ignore selector time and discard the latch on cancel.
+                    if(!was_shots&&!app->menu.extra_mode)title.story_seed=title.resident;
+                    else title.story_seed.reset();
+                }
                 bool fullscreen_failed=false;
                 if(was_options&&app->menu.fullscreen!=previous_settings.fullscreen){
                     const auto desired=app->menu.fullscreen;
@@ -2217,7 +2418,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             demo->render(app->composed.pixels);
             soew::mask_gameplay_tram(app->composed.pixels);
             soew::HudState hud;
-            hud.score=demo->score_core.score;hud.high_score=hud.score;hud.lives=demo->life.lives;hud.bombs=demo->life.bombs;
+            hud.score=app->title_demo->controller.hud_score();hud.high_score=demo->score_core.score;hud.lives=demo->life.lives;hud.bombs=demo->life.bombs;
             hud.power=int(demo->pickups.power);hud.difficulty=demo->rank;
             if(app->scores){const auto stored=app->scores->at(demo->rank).entries[0].score;hud.high_score=std::max(hud.high_score,stored/10);hud.high_continues=stored%10;}
             soew::draw_original_hud(app->composed.pixels,app->font,hud);
@@ -2323,8 +2524,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(app->ending_surface){
             app->composed=Frame{640,400,std::vector<std::uint32_t>(640*400)};
             app->ending_surface->render(app->composed.pixels);
-            if(app->ending_player->staff_playing()){
-                const std::wstring_view hint=words::staff_fast_forward(lang);
+            if(app->staff_song_started&&app->ending_player->staff_skip_available()){
+                std::wstring_view hint=(app->replay_playback?words::replay_staff_controls:words::staff_controls)(lang);
+#ifdef SOEW_ENDING_FIXTURE
+                if(app->ending_fixture&&app->ending_fixture->baseline){
+                    constexpr soew::LocalizedText baseline{L"Z長押し：4倍速",L"Hold Z: 4× speed",L"按住 Z：4 倍速",L"按住 Z：4 倍速"};
+                    hint=baseline(lang);
+                }
+#endif
                 const int x=624-display_text_width(hint,lang);
                 for(int y=12;y<32;++y)std::fill_n(app->composed.pixels.begin()+y*640+x-4,632-x,0u);
                 draw(hint,x,14,0xffffff);
@@ -2474,9 +2681,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if((!app->stage_scene&&!app->audio.pause(!enabled||app->practice_builder.has_value()||app->practice_load.has_value()||app->practice_audio_load.has_value()))||!app->audio.pump()){audio_error(*app);caption(hwnd,*app);InvalidateRect(hwnd,nullptr,FALSE);}
             }
             app->retry_probe.audio_pumped(*app);
-            if(advance_title_demo(hwnd,*app,now))return 0;
+            const bool demo_owns_step=advance_title_demo(hwnd,*app,now);
+            if(app->fidelity){
+                auto &title=*app->fidelity;
+                // Host title steps approximate completed OP outer-loop iterations.
+                // Opening, modal/subscene time and input/paint messages supply no steps.
+                const bool title_active=enabled&&IsWindowEnabled(hwnd)&&!title.menu_loop&&
+                    !demo_owns_step&&fidelity_title_screen(*app);
+                title.resident+=title.clock.advance(now,title_active);
+            }
+            if(demo_owns_step)return 0;
             if(replay_menu_active){
                 app->staff_music_poll=0;
+                if(app->ending_player)app->staff_skip.reset((GetAsyncKeyState('S')&0x8000)!=0);
                 app->stage_clock.advance(now,false);
                 if(enabled&&practice_keys_released()&&!(GetAsyncKeyState(VK_BACK)&0x8000))app->replay_menu.update(0,app->replay_catalog);
                 if(app->replay_seek){
@@ -2641,9 +2858,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 }
             }
             if(app->ending_player){
+#ifdef SOEW_ENDING_FIXTURE
+                if(app->ending_fixture)++app->ending_fixture->batch;
+#endif
                 const auto steps=app->stage_clock.advance(now,enabled);
                 const bool live_key=!app->replay_playback&&!practice_keys_released();
-                const bool fast_live_staff=enabled&&app->focused&&GetForegroundWindow()==hwnd&&z_held;
+                const bool fast_live_ending=enabled&&app->focused&&GetForegroundWindow()==hwnd&&z_held;
                 try{
                     if(app->replay_menu.active()){app->staff_music_poll=0;return 0;}
                     std::optional<unsigned> music_measure;
@@ -2655,13 +2875,37 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             app->audio.playback_generation()==app->staff_song_generation;
                         music_measure=app->staff_music.update(active,app->audio.completed_frames(),app->audio.completed_measure(),elapsed);
                     }
-                    const auto render_ending=[&](const auto &step){app->ending_surface->apply(step,app->ending_player->script().verdict);};
+                    const auto render_ending=[&](const auto &step){
+                        app->ending_surface->apply(step,app->ending_player->script().verdict);
+#ifdef SOEW_ENDING_FIXTURE
+                        if(app->ending_fixture&&step.kind==soew::EndingDrawStep::Kind::Event){
+                            using K=soew::EndingEventKind;
+                            if(step.event.kind==K::VerdictBackdrop||step.event.kind==K::RegisterScore)
+                                app->ending_fixture->trace(step.event.kind==K::VerdictBackdrop?"verdict":"register_score",
+                                    " cursor=",app->ending_player->event_index()," generation=",app->audio.playback_generation(),
+                                    " completed_frames=",app->audio.completed_frames()," review=",int(app->score_review),
+                                    " replay_cursor=",app->replay_cursor);
+                        }
+#endif
+                    };
+                    if(!staff_skip_available(hwnd,*app))app->staff_skip.reset((GetAsyncKeyState('S')&0x8000)!=0);
                     for(unsigned i=0;i<steps&&!app->ending_player->finished();++i){
-                        const bool at_verdict=app->replay_playback?
+                        if(app->staff_skip.take()&&app->ending_player->skip_staff(render_ending)){
+#ifdef SOEW_ENDING_FIXTURE
+                            if(app->ending_fixture)app->ending_fixture->trace("staff_skip"," next=",app->ending_player->event_index(),
+                                " steps=",steps," unused_steps=",steps-i-1," generation=",app->audio.playback_generation(),
+                                " completed_frames=",app->audio.completed_frames()," replay_cursor=",app->replay_cursor);
+#endif
+                            app->stage_clock.defer_batch(now);break;
+                        }
+                        const bool at_boundary=app->replay_playback?
                             app->ending_player->advance_replay_frame(fast_replay,music_measure,render_ending):
-                            app->ending_player->advance_display_frame({live_key,live_key,music_measure},fast_live_staff,render_ending);
-                        if(at_verdict){app->stage_clock.defer_batch(now);break;}
+                            app->ending_player->advance_display_frame({live_key,live_key,music_measure},fast_live_ending,render_ending);
+                        if(at_boundary){app->stage_clock.defer_batch(now);break;}
                     }
+#ifdef SOEW_ENDING_FIXTURE
+                    trace_ending_fixture_state(hwnd,*app,music_measure);
+#endif
                     if(app->ending_player->finished()&&app->score_review==App::ScoreReview::None){
                         if(app->replay_playback)exit_replay_playback(*app,app->tr(L"リプレイが終了しました",L"Replay finished",L"录像回放结束",L"錄影重播結束"));
                         else finish_score_flow(*app,soew::ReplaySaveOrigin::Clear);
@@ -3062,13 +3306,23 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if(!route.stage5_result)throw std::runtime_error("Stage 5 smoke did not reach ending");
                 start_stage5_ending(*app);
                 app->check(!app->stage_scene&&app->ending_player->script().branch==(used?soew::EndingBranch::Bad:soew::EndingBranch::Good));
-                bool saw_story=false,saw_credits=false,saw_staff_hint=false,staff_boundary=false;
+                bool saw_story=false,saw_credits=false,saw_staff_hint=false,staff_boundary=false,verdict_boundary=false;
+                unsigned verdict_masks=0,score_handoffs=0;
                 for(unsigned i=0;i<30000&&!app->ending_player->finished();++i){
                     const bool gate=(i%16)>=8;
-                    const bool boundary=app->ending_player->advance_display_frame({true,gate,std::nullopt},true,
-                        [&](const auto &step){app->ending_surface->apply(step,app->ending_player->script().verdict);});
+                    const bool in_staff=app->ending_player->staff_playing();
+                    const bool boundary=app->ending_player->advance_display_frame({true,gate,0u},true,
+                        [&](const auto &step){
+                            verdict_masks+=step.kind==soew::EndingDrawStep::Kind::VerdictMask;
+                            score_handoffs+=step.kind==soew::EndingDrawStep::Kind::Event&&step.event.kind==soew::EndingEventKind::RegisterScore;
+                            app->ending_surface->apply(step,app->ending_player->script().verdict);
+                        });
+                    if(boundary&&!in_staff){
+                        app->check(!verdict_boundary&&verdict_masks==27&&score_handoffs==0);
+                        verdict_boundary=true;
+                    }
                     if(app->playing_track==12){
-                        if((app->ending_player->staff_playing()&&!saw_staff_hint)||boundary)
+                        if((app->ending_player->staff_playing()&&!saw_staff_hint)||(boundary&&in_staff))
                             app->check(app->midi_mode==(used!=0)&&app->audio.active()&&app->audio.requested_measure()==0&&app->audio.positioned_ticks()==0);
                         if(app->ending_player->staff_playing()&&!saw_staff_hint){
                             std::vector<std::uint32_t> pixels(640*400);
@@ -3076,7 +3330,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             app->check(smoke_repaint()&&app->composed.pixels!=pixels);
                             saw_staff_hint=true;
                         }
-                        if(boundary){
+                        if(boundary&&in_staff){
                             std::vector<std::uint32_t> pixels(640*400);
                             app->ending_surface->render(pixels);
                             app->check(smoke_repaint()&&app->composed.pixels==pixels&&!staff_boundary);
@@ -3086,7 +3340,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     saw_story|=app->playing_track==11;saw_credits|=app->playing_track==12;
                     if(i%512==0){InvalidateRect(hwnd,nullptr,FALSE);UpdateWindow(hwnd);}
                 }
-                app->check(app->ending_player->finished()&&saw_story&&saw_credits&&saw_staff_hint&&staff_boundary);
+                app->check(app->ending_player->finished()&&saw_story&&saw_credits&&saw_staff_hint&&staff_boundary&&verdict_boundary&&score_handoffs==1);
                 return_to_title(*app);app->check(!app->ending_player&&!app->ending_surface&&app->playing_track==0);
             }
             // A silent Story replay accelerates the ending without consuming replay ticks.
@@ -3195,13 +3449,37 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             auto bad=app->practice_menu.spec;bad.stage=8;begin_practice(*app,bad);advance_practice(*app);app->check(app->practice_visible&&!app->stage_scene&&!app->practice_session&&!app->practice_menu.warning.empty());app->practice_visible=false;
             if(!app->evidence_dir.empty()){
                 const auto replay_dir=app->evidence_dir/"rep";
-                app->replay_dir=replay_dir;launch_stage(*app,0);
-                for(unsigned i=0;i<36;++i){const std::uint16_t input=i<18?soew::Left:soew::Right;
+                app->replay_dir=replay_dir;
+                const auto tap=[&](WPARAM key){SendMessageW(hwnd,WM_KEYDOWN,key,0);SendMessageW(hwnd,WM_KEYUP,key,0);};
+                const bool fidelity_fixture=soew::has_locale_assets(app->assets_root);
+                if(fidelity_fixture){
+                    // Exercise the default launch path, not the isolated trial.
+                    app->check(app->fidelity.has_value()&&!app->fidelity_trial);
+                    app->menu.language=soew::Language::English;
+                    app->fidelity->resident=37;
+                    app->menu.music_room=app->menu.options=app->menu.shot_screen=app->menu.extra_mode=false;
+                    app->menu.shot_confirmed=false;app->menu_visible=true;app->menu.selected=0;
+                    app->menu.rank=3;app->menu.shot=0;app->menu.autofire=true;app->menu.allowed=true;
+                    tap(VK_RETURN);
+                    app->check(app->menu.shot_screen&&app->fidelity->story_seed==37);
+                    app->fidelity->clock.defer_batch(GetTickCount64());
+                    SendMessageW(hwnd,WM_TIMER,2,0);
+                    app->check(!app->fidelity->clock.running&&app->fidelity->resident==37&&app->fidelity->story_seed==37);
+                    app->menu.allowed=true;tap(VK_LEFT); // The original selector opens on B.
+                    app->check(app->menu.shot==0);
+                    app->menu.allowed=true;tap(VK_RETURN);
+                    if(!app->stage_scene||!app->recorder)throw std::runtime_error("Fidelity Story fixture failed to start");
+                    const auto &config=app->recorder->replay().config;
+                    app->check(config.seed==37&&config.rules_revision==soew::native_replay_detail::mima_defeat_rules_revision&&config.stage5_mainline&&config.english&&config.rank==3&&config.shot==0&&config.autofire);
+                    app->check(app->stage_scene->resident_frame==37&&app->stage_scene->fidelity_rules);
+                }else launch_stage(*app,0);
+                soew::ShotInput shot;shot.event(true,true);
+                for(unsigned i=0;i<36;++i){
+                    const auto input=std::uint16_t((i<18?soew::Left:soew::Right)|(fidelity_fixture&&shot.tick(true)?soew::Shot:0));
                     const auto step=app->replay_session->tick(*app->stage_scene,soew::normalize_replay_tick(input));
                     if(!step.consumed_tick||!app->recorder->record(step.event))throw std::runtime_error("Replay fixture input was not recorded");
                 }
                 const auto expected=soew::replay_state_digest(*app->stage_scene);
-                const auto tap=[&](WPARAM key){SendMessageW(hwnd,WM_KEYDOWN,key,0);SendMessageW(hwnd,WM_KEYUP,key,0);};
                 tap(VK_ESCAPE);tap(VK_DOWN);tap(VK_DOWN);
                 app->check(app->run_pause_menu&&app->pause_choice==2);
                 tap(VK_RETURN);
@@ -3212,6 +3490,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 tap(VK_RETURN);app->check(!app->stage_scene&&!app->recorder);
                 const auto file=soew::ReplaySlotStore(replay_dir).path(0);
                 if(!fs::is_regular_file(file))throw std::runtime_error("Replay was not saved");
+                if(fidelity_fixture){app->menu.language=soew::Language::Japanese;app->menu.autofire=false;}
                 const auto title_song=app->audio.song_hash(),title_pcm=app->audio.pcm_hash();
                 const auto title_samples=app->audio.submitted();
                 const auto check_replay_audio=[&]{
@@ -3253,6 +3532,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     case WM_DESTROY: cancel_gameplay_audio(*app);if(app->practice_audio_cancel)app->practice_audio_cancel->store(true,std::memory_order_relaxed);
         if(app->title_demo)cancel_title_demo_work(*app->title_demo);
         if(!title_demo_active(*app))save_settings(*app);
+#ifdef SOEW_ENDING_FIXTURE
+        if(app->ending_fixture)app->ending_fixture->trace("close"," review=",int(app->score_review)," replay_cursor=",app->replay_cursor);
+#endif
         if(!app->audio.stop())std::cerr<<"Audio cleanup: "<<app->audio.error()<<'\n';PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, message, w, l);
@@ -3264,11 +3546,17 @@ int wmain(int argc, wchar_t **argv) {
         if(len == 0 || len >= 32768) throw std::runtime_error("Executable path unavailable");
         fs::path assets = fs::path(executable).parent_path() / "content";
         fs::path evidence_dir,host_perf_log;
+#ifdef SOEW_ENDING_FIXTURE
+        EndingFixture ending_fixture;
+        bool ending_fixture_requested=false;
+        fs::path ending_fixture_log;
+#endif
         const fs::path install_dir=fs::path(executable).parent_path();
         fs::path settings_dir=install_dir/"user", replay_file;
         const bool portable=fs::is_regular_file(install_dir/"portable.ini");
         if(portable)settings_dir=install_dir/"save"; // Keep earlier user/ files untouched.
-        bool settings_probe=false,explicit_settings_dir=false,stage4_trial=false,stage5_trial=false,stage5_mainline=false,extra_trial=false,extra_candidate=false;
+        bool settings_probe=false,explicit_settings_dir=false,fidelity_trial=false;
+        bool stage4_trial=false,stage5_trial=false,stage5_mainline=false,extra_trial=false,extra_candidate=false;
         int extra_shot=-1;
         bool stage_dump_fire=false,stage_dump_bomb=false,stage_dump_protected=false,rika_probe=false,preboss_dump=false;
         unsigned rika_probe_damage=0;
@@ -3294,6 +3582,29 @@ int wmain(int argc, wchar_t **argv) {
                 else if(value==L"zh-Hant")language_override=soew::Language::ChineseTraditional;
                 else throw std::runtime_error("Expected --language ja, en, zh-Hans or zh-Hant");
             }
+#ifdef SOEW_ENDING_FIXTURE
+            else if(arg==L"--ending-fixture"&&i+3<argc&&!ending_fixture_requested){
+                ending_fixture_requested=true;
+                const std::wstring_view branch=argv[++i],playback=argv[++i],music=argv[++i];
+                if(branch==L"good")ending_fixture.branch=soew::EndingBranch::Good;
+                else if(branch==L"bad")ending_fixture.branch=soew::EndingBranch::Bad;
+                else if(branch==L"extra")ending_fixture.branch=soew::EndingBranch::Extra;
+                else throw std::runtime_error("Expected ending branch good, bad or extra");
+                if(playback==L"replay")ending_fixture.replay=true;
+                else if(playback!=L"live")throw std::runtime_error("Expected ending playback live or replay");
+                if(music==L"fm")ending_fixture.music=1;
+                else if(music==L"midi")ending_fixture.music=2;
+                else if(music!=L"off")throw std::runtime_error("Expected ending music off, fm or midi");
+            }
+            else if(arg==L"--ending-fixture-baseline")ending_fixture.baseline=true;
+            else if(arg==L"--ending-fixture-from-story")ending_fixture.from_story=true;
+            else if(arg==L"--ending-fixture-log"&&i+1<argc){
+                ending_fixture_log=argv[++i];
+                if(!ending_fixture_log.is_absolute()||ending_fixture_log.extension()!=L".txt"||
+                   !fs::is_directory(ending_fixture_log.parent_path())||fs::exists(fs::symlink_status(ending_fixture_log)))
+                    throw std::runtime_error("--ending-fixture-log needs an unused absolute .txt path in an existing directory");
+            }
+#endif
             else if(arg == L"--smoke-evidence" && i + 1 < argc) {evidence_dir=argv[++i];}
             else if(arg == L"--host-perf" && i + 1 < argc){
                 host_perf_log=argv[++i];
@@ -3343,6 +3654,7 @@ int wmain(int argc, wchar_t **argv) {
             else if(arg == L"--stage4-trial") stage4_trial=true;
             else if(arg == L"--stage5-trial") stage5_trial=true;
             else if(arg == L"--stage5-mainline") stage5_mainline=true;
+            else if(arg == L"--fidelity-trial") fidelity_trial=true;
             else if(arg == L"--extra-trial") extra_trial=true;
             else if(arg == L"--extra-candidate") extra_candidate=true;
             else if(arg == L"--extra-shot"&&i+1<argc){
@@ -3366,12 +3678,29 @@ int wmain(int argc, wchar_t **argv) {
         if(retry_probe.disable_intro&&(retry_mode<0||retry_probe.section!=RetrySection::StageStart))
             throw std::runtime_error("--retry-intro-off requires a stage-start retry benchmark");
         const bool diagnostic=smoke||test||dump_only||timed_test||score_timed_test||async_practice_test||settings_probe||stage_dump_id>=0||rika_probe||preboss_dump||options_dump||shots_dump||scores_dump||music_dump;
+#ifdef SOEW_ENDING_FIXTURE
+        if(!ending_fixture_requested||diagnostic||fidelity_trial||stage4_trial||stage5_trial||stage5_mainline||extra_trial||extra_candidate||
+           !replay_file.empty()||title_demo_override.has_value()||explicit_settings_dir)
+            throw std::runtime_error("Expected --ending-fixture good|bad|extra live|replay off|fm|midi as an isolated mode");
+        skip_opening=true;
+#endif
+        if(fidelity_trial){
+            if(!explicit_settings_dir||!settings_dir.is_absolute())
+                throw std::runtime_error("--fidelity-trial requires an explicit absolute --settings-dir in an isolated trial profile");
+            settings_dir=settings_dir.lexically_normal();
+            if(!settings_dir.has_filename())settings_dir=settings_dir.parent_path();
+            if(!settings_dir.has_relative_path()||settings_dir.filename()==L"rep")
+                throw std::runtime_error("--fidelity-trial needs a settings directory distinct from its sibling rep directory");
+            if(diagnostic||!replay_file.empty()||stage4_trial||stage5_trial||extra_trial||extra_candidate)
+                throw std::runtime_error("--fidelity-trial requires an interactive Stage 5 mainline launch");
+            stage5_mainline=true;
+        }
         if(!replay_file.empty()&&(diagnostic||stage4_trial||stage5_trial||stage5_mainline||extra_trial||extra_candidate))throw std::runtime_error("Replay is a standalone launch mode");
         const bool interactive_title=!diagnostic&&replay_file.empty()&&!stage4_trial&&!stage5_trial&&!extra_trial;
         if(title_demo_override.value_or(false)&&!interactive_title)
             throw std::runtime_error("--title-demo requires an interactive title launch");
         if(portable&&!diagnostic&&replay_file.empty()&&!stage4_trial&&!stage5_trial&&!stage5_mainline&&!extra_trial&&!extra_candidate)extra_candidate=true;
-        const bool title_demo=interactive_title&&title_demo_override.value_or((portable||extra_candidate)&&
+        const bool title_demo=interactive_title&&title_demo_override.value_or((portable||extra_candidate||fidelity_trial)&&
             std::all_of(soew::title_demos.begin(),soew::title_demos.end(),[&](const auto &spec){
                 std::error_code ignored;
                 return fs::is_regular_file(assets/spec.filename,ignored);
@@ -3402,6 +3731,12 @@ int wmain(int argc, wchar_t **argv) {
         }
         if(async_practice_test&&(smoke||test||dump_only||timed_test||score_timed_test))throw std::runtime_error("Async practice test cannot be combined with other test modes");
         App app{};app.assets_root=assets;app.evidence_dir=evidence_dir;app.async_practice_test=async_practice_test;app.async_exit_test=async_exit_test;
+#ifndef SOEW_ENDING_FIXTURE
+        // Regular title launches use the verified Story rules. The trial flag
+        // only selects its isolated profile and window label, not the rules.
+        if(interactive_title||(smoke&&!evidence_dir.empty()))app.fidelity.emplace();
+        app.fidelity_trial=fidelity_trial;
+#endif
         if(title_demo)app.title_demo.emplace();
         if(!host_perf_log.empty())app.host_perf=std::make_unique<HostPerf>();
         if(!evidence_dir.empty()&&(!smoke||!fs::is_directory(evidence_dir)))throw std::runtime_error("Smoke evidence requires existing isolated directory");
@@ -3410,6 +3745,15 @@ int wmain(int argc, wchar_t **argv) {
         app.practice_menu.capabilities=soew::practice_capabilities();
         app.replay_dir=explicit_settings_dir?settings_dir.parent_path()/"rep":install_dir/"rep";
         app.settings_enabled=replay_file.empty()&&!(extra_trial||stage4_trial||stage5_trial||async_practice_test||smoke||test||dump_only||timed_test||score_timed_test||stage_dump_id>=0||rika_probe||preboss_dump);
+#ifdef SOEW_ENDING_FIXTURE
+        app.settings_enabled=false;app.replay_recording=false;app.title_demo.reset();
+        app.ending_fixture.emplace(std::move(ending_fixture));
+        if(!ending_fixture_log.empty()){
+            app.ending_fixture->log.open(ending_fixture_log,std::ios::out|std::ios::noreplace);
+            if(!app.ending_fixture->log)throw std::runtime_error("Could not create ending fixture log");
+        }
+        app.menu.music=app.ending_fixture->music;
+#endif
         soew::validate_locale_assets(assets);
         try { app.chinese_text=soew::ChineseDisplayPack::load(assets,[&](std::string_view text){verify_chinese_manifest(assets,text);}); }
         catch(const std::exception& error){std::cerr<<"Chinese display pack unavailable: "<<error.what()<<'\n';}
@@ -3511,7 +3855,7 @@ int wmain(int argc, wchar_t **argv) {
         if(!opening_pi||!opening_pi->palette)throw std::runtime_error("Opening palette unavailable");
         app.opening_strips={load(assets,"OPA.PI",false,&*opening_pi->palette),load(assets,"OPB.PI",false,&*opening_pi->palette),load(assets,"OPC.PI",false,&*opening_pi->palette)};
         if(!replay_file.empty()||extra_trial||stage4_trial||stage5_trial||async_practice_test||smoke||skip_opening||options_dump||shots_dump||scores_dump||music_dump)app.opening.skip();
-        app.stage4_trial=stage4_trial;app.stage5_trial=stage5_trial;app.stage5_mainline=stage5_mainline||extra_candidate;
+        app.stage4_trial=stage4_trial;app.stage5_trial=stage5_trial;app.stage5_mainline=stage5_mainline||extra_candidate||interactive_title;
         app.extra_trial=extra_trial;app.extra_candidate=extra_candidate;
         if(extra_shot>=0)app.extra_shot=unsigned(extra_shot);
         if(app.stage5_mainline){
@@ -3541,6 +3885,22 @@ int wmain(int argc, wchar_t **argv) {
         app.score_timed_test=score_timed_test;
         app.timed_test=timed_test;app.test_started=GetTickCount64();app.clock.reset(app.test_started);
         if(timed_test){SetWindowPos(hwnd,HWND_TOPMOST,20,20,1000,700,SWP_SHOWWINDOW);SetForegroundWindow(hwnd);SetFocus(hwnd);}
+#ifdef SOEW_ENDING_FIXTURE
+        if(app.ending_fixture){
+            auto &fixture=*app.ending_fixture;
+            const bool extra=fixture.branch==soew::EndingBranch::Extra,bad=fixture.branch==soew::EndingBranch::Bad;
+            fixture.started=GetTickCount64();
+            fixture.trace("start"," branch=",extra?"extra":bad?"bad":"good"," mode=",fixture.replay?"replay":"live",
+                " music=",fixture.music," baseline=",fixture.baseline," story=",fixture.from_story,
+                " foreground=",GetForegroundWindow()==hwnd," wave_devices=",waveOutGetNumDevs(),
+                " hwnd=",reinterpret_cast<std::uintptr_t>(hwnd));
+            if(fixture.replay){app.replay_playback.emplace();app.replay_cursor=123;}
+            const soew::EndingRun run{.continues_used=bad?1u:0u,.rank=extra?4u:0u,.score=265791,.skill=77,.extra_unlocked=extra};
+            const soew::NativeScoreEntry entry{"",run.rank,run.shot_type,run.continues_used,run.score,!extra&&!bad,soew::NativeScoreEntry::all_stages};
+            start_ending(app,run,entry);app.stage_clock.reset(fixture.started);
+            caption(hwnd,app);InvalidateRect(hwnd,nullptr,FALSE);
+        }else
+#endif
         if(!replay_file.empty()){
             launch_replay(app,replay_file);
             caption(hwnd,app);InvalidateRect(hwnd,nullptr,FALSE);

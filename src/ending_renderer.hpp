@@ -16,6 +16,29 @@ struct EndingPlaybackInput {
     std::optional<unsigned> music_measure; // Elapsed full measures; absent if no driver is available.
 };
 
+class StaffSkipTap {
+public:
+    static constexpr std::uint32_t max_press_ms = 500;
+
+    void reset(bool held) { *this = {}; blocked_ = held; }
+
+    void press(bool available, bool modified, bool repeat, std::uint32_t now) {
+        if (available && !modified && !repeat && !blocked_ && !pressed_at_) pressed_at_ = now;
+        else cancel_press();
+    }
+    void release(bool available, bool modified, std::uint32_t now) {
+        if (available && !modified && pressed_at_ && now - *pressed_at_ < max_press_ms) pending_ = true;
+        cancel_press();
+        blocked_ = false;
+    }
+    void cancel_press() { pressed_at_.reset(); }
+    bool take() { return std::exchange(pending_, false); }
+
+private:
+    std::optional<std::uint32_t> pressed_at_;
+    bool blocked_ = false, pending_ = false;
+};
+
 // An active but not-yet-reported song is at measure zero, not in fallback.
 // The caller supplies elapsed foreground time only, and only for this song.
 struct StaffMusicClock {
@@ -77,24 +100,50 @@ struct EndingDrawStep {
 
 class EndingPlayer {
 public:
-    explicit EndingPlayer(EndingScript script) : script_(std::move(script)) {}
+    explicit EndingPlayer(EndingScript script) : script_(std::move(script)) {
+        if (script_.staff.begin == script_.staff.end) return;
+        const auto gate = std::find_if(script_.events.begin() + script_.staff.end, script_.events.end(),
+            [](const EndingEvent& e) { return e.kind == EndingEventKind::WaitKey; });
+        if (gate != script_.events.end()) verdict_gate_ = std::size_t(gate - script_.events.begin());
+    }
 
     [[nodiscard]] const EndingScript& script() const { return script_; }
     [[nodiscard]] std::size_t event_index() const { return cursor_; }
     [[nodiscard]] bool finished() const { return cursor_ == script_.events.size() && delay_ == 0; }
     [[nodiscard]] bool staff_playing() const { return script_.staff.contains(cursor_); }
+    [[nodiscard]] bool staff_skip_available() const {
+        return staff_playing() && cursor_ > script_.staff.begin && script_.branch != EndingBranch::Extra;
+    }
 
-    // A display step has at most four Staff ticks. True tells the host to discard
-    // any catch-up steps from the same timer batch before starting the verdict.
     template<class Sink>
-    bool advance_display_frame(EndingPlaybackInput input, bool fast_staff, Sink&& sink) {
-        if (!fast_staff || !staff_playing()) {
+    bool skip_staff(Sink&& sink) {
+        if (!staff_skip_available()) return false;
+        // Complete only Staff's final blackout; the Verdict starts next batch.
+        sink(EndingDrawStep{EndingDrawStep::Kind::Tone, script_.events[script_.staff.end - 1], 0});
+        cursor_ = script_.staff.end;
+        step_ = delay_ = 0;
+        gate_sample_ = gate_wait_press_ = false;
+        return true;
+    }
+
+    [[nodiscard]] bool verdict_revealing() const {
+        return verdict_gate_ && cursor_ >= script_.staff.end && cursor_ < *verdict_gate_;
+    }
+
+    // Accelerate presentation, not the player's release/press gate or score UI.
+    // True tells the host to discard the rest of its timer batch at either boundary.
+    template<class Sink>
+    bool advance_display_frame(EndingPlaybackInput input, bool held_z, Sink&& sink) {
+        const bool staff = staff_playing();
+        prepare_staff_input(input, held_z && staff);
+        if (!held_z || (!staff && !verdict_revealing())) {
             tick(input, sink);
             return false;
         }
+        const auto end = staff ? script_.staff.end : *verdict_gate_;
         for (unsigned i = 0; i < replay_view_speed(true); ++i) {
-            tick_until(input, sink, script_.staff.end);
-            if (!staff_playing()) return true;
+            tick_until(input, sink, end);
+            if (cursor_ == end) return true;
         }
         return false;
     }
@@ -105,11 +154,8 @@ public:
     bool advance_replay_frame(bool held_z, std::optional<unsigned> music_measure, Sink&& sink) {
         for (unsigned i = 0; i < replay_view_speed(held_z) && !finished(); ++i) {
             const bool fast_staff = held_z && staff_playing();
-            // Once accelerated Staff leaves real-time music behind, use the
-            // scripted no-driver waits even after release. Audio still plays.
-            replay_staff_frame_clock_ |= fast_staff;
-            const EndingPlaybackInput input{false, (replay_frame_++ % 48 >= 24),
-                replay_staff_frame_clock_ ? std::nullopt : music_measure};
+            EndingPlaybackInput input{false, (replay_frame_++ % 48 >= 24), music_measure};
+            prepare_staff_input(input, fast_staff);
             tick_until(input, sink, fast_staff ? script_.staff.end : script_.events.size());
             if (fast_staff && !staff_playing()) return true;
         }
@@ -273,7 +319,15 @@ private:
     int step_ = 0, delay_ = 0;
     bool gate_sample_ = false, gate_wait_press_ = false;
     unsigned replay_frame_ = 0;
-    bool replay_staff_frame_clock_ = false;
+    bool staff_frame_clock_ = false;
+    std::optional<std::size_t> verdict_gate_;
+
+    void prepare_staff_input(EndingPlaybackInput& input, bool fast_staff) {
+        // Once accelerated Staff gets ahead of the song, do not snap back
+        // to real-time cue waits on release. The song keeps playing normally.
+        staff_frame_clock_ |= fast_staff;
+        if (staff_frame_clock_) input.music_measure.reset();
+    }
 
     void wait(int frames) { delay_ = frames; }
     void next() {
