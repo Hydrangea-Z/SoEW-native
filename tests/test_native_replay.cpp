@@ -106,6 +106,34 @@ NativeReplay repeated_run(NativeReplay run,std::uint32_t count){
     return run;
 }
 
+void v6_slowdown_cases(const NativeReplay &run){
+    for(const auto count:{1u,2048u}){
+        auto recording=repeated_run(run,count);
+        recording.config.rules_revision=mima_defeat_rules_revision;
+        const auto old_bytes=encode(recording);
+        recording.slowdown=ReplaySlowdownStats{0x0102030405060708ull,0x0102030405ull};
+        const auto bytes=encode(recording);
+        check(get(bytes,8,2)==slowdown_version&&get(bytes,22,2)==(count==1?raw_payload:deflate_payload));
+        auto expected=old_bytes;expected[8]=6;
+        Bytes timing;put(timing,0x0102030405060708ull,8);put(timing,0x0102030405ull,8);
+        expected.insert(expected.begin()+v2_header_size,timing.begin(),timing.end());reseal(expected);
+        check(bytes==expected&&decode(bytes)==recording&&listing(bytes).slowdown==recording.slowdown);
+        auto metadata_only=decode(bytes,false);check(metadata_only.events.empty()&&metadata_only.slowdown==recording.slowdown);
+        auto bad=bytes;bad[v2_header_size+8]^=1;check_rejected_bytes(bad); // Timing is covered by the replay checksum.
+        bad=bytes;std::fill_n(bad.begin()+v2_header_size,8,0);reseal(bad);check_rejected_bytes(bad);
+        bad=bytes;std::fill_n(bad.begin()+v2_header_size+8,8,255);reseal(bad);check_rejected_bytes(bad);
+        bad=bytes;bad[11]|=2;reseal(bad);check_rejected_bytes(bad); // Calibrated without Practice.
+        bad=bytes;bad.resize(v2_header_size+slowdown_header_size-1);reseal(bad);check_rejected_bytes(bad);
+        check_rejected([&]{encode(recording,current_version);});
+        recording.slowdown=ReplaySlowdownStats{1,2};check_rejected([&]{encode(recording);});
+    }
+    auto extra=run;
+    extra.config.stage=5;extra.config.rank=4;extra.config.extra=true;
+    extra.config.rules_revision=extra_sigma_commit_rules_revision;
+    extra=repeated_run(extra,2048);extra.slowdown=ReplaySlowdownStats{33000,25};
+    check(decode(encode(extra))==extra&&listing(encode(extra)).seek_stages==0);
+}
+
 void v3_payload_cases(const NativeReplay &run,const Bytes &bytes_v2){
     constexpr std::size_t payload_offset=168,mode_offset=22;
     check(v2_header_size==payload_offset&&current_version==3&&v2_version==2);
@@ -429,6 +457,7 @@ int main(int argc,char **argv){
         auto run=modern.replay();run.name="WIN TEST";run.played_at=1'789'101'234;
         const auto bytes_v2=encode(run,v2_version);
         fixed_v2_layout(run,bytes_v2);
+        v6_slowdown_cases(run);
         v3_payload_cases(run,bytes_v2);
         story_rules_revision_cases(run);
         v4_practice_cases();

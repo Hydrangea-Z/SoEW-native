@@ -65,6 +65,11 @@ struct NativeReplayPractice {
     PracticeStartRule start_rule=PracticeStartRule::LegacyV4;
     bool operator==(const NativeReplayPractice&) const=default;
 };
+struct ReplaySlowdownStats {
+    std::uint64_t active_ms=0,lost_ms=0;
+    bool valid()const{return active_ms!=0&&lost_ms<=active_ms;}
+    bool operator==(const ReplaySlowdownStats&) const=default;
+};
 struct NativeReplay {
     NativeReplayConfig config;
     std::vector<NativeReplayEvent> events;
@@ -72,6 +77,7 @@ struct NativeReplay {
     std::uint64_t played_at=0; // Unix seconds, UTC.
     std::optional<NativeReplaySummary> summary;
     std::optional<NativeReplayPractice> practice;
+    std::optional<ReplaySlowdownStats> slowdown{};
     bool operator==(const NativeReplay&) const=default;
 };
 struct NativeReplayListing {
@@ -81,6 +87,7 @@ struct NativeReplayListing {
     std::optional<NativeReplaySummary> summary;
     std::optional<NativeReplayPractice> practice;
     std::uint8_t seek_stages=0; // Later Story stages containing at least one tick.
+    std::optional<ReplaySlowdownStats> slowdown{};
     bool operator==(const NativeReplayListing&) const=default;
 };
 inline NativeReplayConfig practice_replay_config(const PracticeSpec &spec,int music,bool reduced,bool autofire){
@@ -93,8 +100,9 @@ using Bytes=std::vector<std::uint8_t>;
 inline constexpr std::array<std::uint8_t,8> magic={'S','O','E','W','R','P','L','Y'};
 inline constexpr std::size_t header_size=32,v2_header_size=168,v4_header_size=192,event_size=4;
 inline constexpr std::size_t v5_header_size=v4_header_size+1;
-inline constexpr std::size_t max_file_size=v5_header_size+event_size*native_replay_max_events;
-inline constexpr std::uint16_t version=1,v2_version=2,current_version=3,practice_version=4,calibrated_practice_version=5;
+inline constexpr std::size_t slowdown_header_size=16;
+inline constexpr std::size_t max_file_size=v5_header_size+slowdown_header_size+event_size*native_replay_max_events;
+inline constexpr std::uint16_t version=1,v2_version=2,current_version=3,practice_version=4,calibrated_practice_version=5,slowdown_version=6;
 inline constexpr std::uint16_t raw_payload=0,deflate_payload=1;
 inline constexpr std::uint8_t legacy_rules_revision=1,story_rules_revision=2,rika_score_rules_revision=3,stones_rules_revision=4,marisa_star_rules_revision=5,mima_orb_rules_revision=6,mima_defeat_rules_revision=7,extra_sigma_commit_rules_revision=8;
 inline constexpr bool needs_current_story_format(std::uint8_t revision){
@@ -109,6 +117,10 @@ inline constexpr bool needs_current_replay_format(std::uint8_t revision){
 inline constexpr std::uint64_t max_played_at=253402300799ull; // 9999-12-31 23:59:59 UTC.
 inline constexpr std::uint16_t input_bits=Up|Down|Left|Right|Shot|Bomb|Cancel|OK|Q|UpLeft|UpRight|DownLeft|DownRight;
 inline constexpr std::uint16_t launch_bits=0x3f,english_launch_bit=0x40;
+// V6 keeps the V3/V4/V5 header layout, then adds two u64 millisecond counts.
+// These V6-only flags distinguish the two Practice recipes from Story/Extra.
+inline constexpr std::uint16_t v6_practice_bit=0x100,v6_calibrated_bit=0x200;
+inline constexpr std::uint16_t v6_layout_bits=v6_practice_bit|v6_calibrated_bit;
 inline bool valid_config(const NativeReplayConfig &v,bool practice=false){
     const bool valid_rules=v.rules_revision==legacy_rules_revision?!v.english:
         v.rules_revision==extra_sigma_commit_rules_revision?(!practice&&!v.english&&v.extra):
@@ -198,14 +210,19 @@ struct ReplaySequence {
 };
 inline Bytes encode(const NativeReplay &run,std::uint16_t file_version){
     const auto &v=run.config;
-    const bool v5=file_version==calibrated_practice_version;
-    const bool v2=file_version!=version,v4=file_version==practice_version||v5;
-    const auto events_start=v5?v5_header_size:v4?v4_header_size:v2?v2_header_size:header_size;
+    const bool v6=file_version==slowdown_version;
+    const auto layout=v6?(run.practice?(run.practice->start_rule==PracticeStartRule::Calibrated?
+        calibrated_practice_version:practice_version):current_version):file_version;
+    const bool v5=layout==calibrated_practice_version;
+    const bool v2=layout!=version,v4=layout==practice_version||v5;
+    const auto events_start=(v5?v5_header_size:v4?v4_header_size:v2?v2_header_size:header_size)+
+        (v6?slowdown_header_size:0);
     if(run.practice && run.practice->start_rule!=(v5?PracticeStartRule::Calibrated:PracticeStartRule::LegacyV4))
         throw std::runtime_error("Practice replay start rule does not match the format");
-    if((file_version!=version&&file_version!=v2_version&&file_version!=current_version&&!v4)||
-       v2!=run.summary.has_value()||v4!=run.practice.has_value()||
-       (needs_current_replay_format(v.rules_revision)&&file_version!=current_version))
+    if((layout!=version&&layout!=v2_version&&layout!=current_version&&!v4)||
+       v2!=run.summary.has_value()||v4!=run.practice.has_value()||v6!=run.slowdown.has_value()||
+       (v6&&!run.slowdown->valid())||
+       (needs_current_replay_format(v.rules_revision)&&layout!=current_version))
         throw std::runtime_error("Invalid native replay version for this recording");
     if(!(v4?valid_practice_config(v,*run.practice):valid_config(v))||!valid_name(run.name)||
        run.played_at>max_played_at||run.events.empty()||run.events.size()>native_replay_max_events||
@@ -217,7 +234,7 @@ inline Bytes encode(const NativeReplay &run,std::uint16_t file_version){
     out.insert(out.end(),magic.begin(),magic.end());put(out,file_version,2);
     put(out,unsigned(v.reduced)|(unsigned(v.autofire)<<1)|(unsigned(v.stage4_trial)<<2)|
         (unsigned(v.stage5_trial)<<3)|(unsigned(v.stage5_mainline)<<4)|(unsigned(v.extra)<<5)|
-        (v.english?english_launch_bit:0),2);
+        (v.english?english_launch_bit:0)|(v6&&v4?v6_practice_bit:0)|(v6&&v5?v6_calibrated_bit:0),2);
     put(out,v.seed,4);
     for(int n:{v.stage,v.shot,v.rank,v.lives,v.bombs,v.music})put(out,static_cast<unsigned>(n),1);
     put(out,0,2);put(out,run.events.size(),4);put(out,0,4);
@@ -250,6 +267,9 @@ inline Bytes encode(const NativeReplay &run,std::uint16_t file_version){
         out.resize(184,0);put(out,p.start_hash,8);
         if(v5)put(out,1,1); // Explicit calibrated entry rule; v4 reserved bytes stay zero.
     }
+    if(v6){
+        put(out,run.slowdown->active_ms,8);put(out,run.slowdown->lost_ms,8);
+    }
     ReplaySequence sequence{{v.stage,false,v4},0,{},v2};
     for(const auto &e:run.events){
         if(!sequence.accept(e))throw std::runtime_error("Invalid native replay event sequence");
@@ -258,7 +278,7 @@ inline Bytes encode(const NativeReplay &run,std::uint16_t file_version){
         put(out,e.input,2);
     }
     if(v2&&!sequence.matches(*run.summary))throw std::runtime_error("Invalid native replay terminal or split summary");
-    if(file_version==current_version||v4){
+    if(layout==current_version||v4){
         const auto size=static_cast<uLong>(out.size()-events_start);
         // Limit the output to strictly less than the original event payload.
         // Z_BUF_ERROR here simply means that raw storage is smaller or equal.
@@ -276,7 +296,9 @@ inline Bytes encode(const NativeReplay &run,std::uint16_t file_version){
     return out;
 }
 inline Bytes encode(const NativeReplay &run){
-    return encode(run,run.practice?(run.practice->start_rule==PracticeStartRule::Calibrated?calibrated_practice_version:practice_version):run.summary?current_version:version);
+    return encode(run,run.slowdown?slowdown_version:run.practice?
+        (run.practice->start_rule==PracticeStartRule::Calibrated?calibrated_practice_version:practice_version):
+        run.summary?current_version:version);
 }
 inline Bytes inflate_events(std::span<const std::uint8_t> payload,std::size_t expected){
     Bytes events(expected);
@@ -292,21 +314,26 @@ inline NativeReplay decode(const Bytes &bytes,bool include_events=true,std::uint
     if(bytes.size()<header_size||bytes.size()>max_file_size||!std::equal(magic.begin(),magic.end(),bytes.begin()))
         throw std::runtime_error("Not a native SoEW replay or invalid file size");
     const auto file_version=get(bytes,8,2);
-    const bool v5=file_version==calibrated_practice_version;
-    const bool v4=file_version==practice_version||v5;
-    const bool v2=file_version==v2_version||file_version==current_version||v4;
-    if(!v2&&file_version!=version)throw std::runtime_error("Unsupported native replay version");
+    const bool v6=file_version==slowdown_version;
     const auto flags=get(bytes,10,2),mode=get(bytes,22,2),count=get(bytes,24,4);
-    const auto events_start=v5?v5_header_size:v4?v4_header_size:v2?v2_header_size:header_size;
+    const auto layout=v6?(flags&v6_practice_bit?(flags&v6_calibrated_bit?
+        calibrated_practice_version:practice_version):current_version):file_version;
+    const bool v5=layout==calibrated_practice_version;
+    const bool v4=layout==practice_version||v5;
+    const bool v2=layout==v2_version||layout==current_version||v4;
+    if(!v2&&layout!=version)throw std::runtime_error("Unsupported native replay version");
+    const auto base_header=v5?v5_header_size:v4?v4_header_size:v2?v2_header_size:header_size;
+    const auto events_start=base_header+(v6?slowdown_header_size:0);
     if(!count||count>native_replay_max_events||
-       (mode!=raw_payload&&((file_version!=current_version&&!v4)||mode!=deflate_payload))||
+       (v6&&(flags&v6_calibrated_bit)&&!v4)||
+       (mode!=raw_payload&&((layout!=current_version&&!v4)||mode!=deflate_payload))||
        bytes.size()<events_start)
         throw std::runtime_error("Invalid native replay header");
     const auto revision=v2?bytes[54]:legacy_rules_revision;
     if(revision!=legacy_rules_revision&&((!fidelity_story_revision(revision)&&revision!=extra_sigma_commit_rules_revision)||v4||
-       (needs_current_replay_format(revision)&&file_version!=current_version)))
+       (needs_current_replay_format(revision)&&layout!=current_version)))
         throw std::runtime_error("Unsupported native replay rules revision");
-    const auto allowed_flags=launch_bits|(fidelity_story_revision(revision)?english_launch_bit:0);
+    const auto allowed_flags=launch_bits|(fidelity_story_revision(revision)?english_launch_bit:0)|(v6?v6_layout_bits:0);
     if(flags&~std::uint64_t(allowed_flags))throw std::runtime_error("Invalid native replay header");
     const auto expected=static_cast<std::size_t>(count)*event_size;
     const auto stored=std::span<const std::uint8_t>(bytes).subspan(events_start);
@@ -355,6 +382,11 @@ inline NativeReplay decode(const Bytes &bytes,bool include_events=true,std::uint
             else if(boundary!=NativeReplayBoundary{})throw std::runtime_error("Invalid empty native replay boundary");
         }
     }
+    if(v6){
+        const ReplaySlowdownStats slowdown{get(bytes,base_header,8),get(bytes,base_header+8,8)};
+        if(!slowdown.valid())throw std::runtime_error("Invalid replay slowdown statistics");
+        run.slowdown=slowdown;
+    }
     Bytes inflated;
     auto events=stored;
     if(mode==deflate_payload){
@@ -402,7 +434,7 @@ inline Bytes read_file(const std::filesystem::path &path){
 inline NativeReplayListing listing(const Bytes &bytes){
     std::uint8_t seek_stages=0;
     auto run=decode(bytes,false,&seek_stages);
-    return {run.config,std::move(run.name),run.played_at,std::move(run.summary),std::move(run.practice),seek_stages};
+    return {run.config,std::move(run.name),run.played_at,std::move(run.summary),std::move(run.practice),seek_stages,run.slowdown};
 }
 }
 inline NativeReplay load_native_replay(const std::filesystem::path &path){

@@ -172,11 +172,12 @@ void save_flows(){
     check(h.press(M::cancel).action==A::Back&&m.origin()==O::GameOver);
 }
 
-void slowdown_sidecar(const std::filesystem::path &base){
+void slowdown_files(const std::filesystem::path &base){
     using namespace soew;
     using namespace soew::native_replay_detail;
     using namespace soew::replay_slots_detail;
     unsigned n=0;
+#ifdef _WIN32
     for(const auto &[len,expected]:std::array<std::pair<std::size_t,std::string_view>,5>{{
         {0,"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
         {55,"9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
@@ -186,6 +187,7 @@ void slowdown_sidecar(const std::filesystem::path &base){
         const auto digest=replay_digest(Bytes(len,'a'));
         check(digest&&slowdown_path({},*digest)==".soew-replay-"+std::string(expected)+".slowdown");
     }
+#endif
     struct Cleanup {
         fs::path path;
         ~Cleanup(){if(!path.empty()){std::error_code ignored;fs::remove_all(path,ignored);}}
@@ -212,63 +214,48 @@ void slowdown_sidecar(const std::filesystem::path &base){
     check(!copied.slowdown_stats(copied.inspect(0,false)));
     check(store.save(0,run,nullptr,measured)==ReplaySlotSaveResult::Saved);
     const auto rep=read_file(store.path(0));
-    check(rep==read_file(copied.path(0))&&rep==encode(run)&&store.load(0)==run);
-    const auto digest=replay_digest(rep);
-    check(digest.has_value());
-    const auto meta=slowdown_path(rep_dir,*digest);
-    const auto meta_bytes=read_file(meta);
-    const auto entry=store.inspect(0,false);
-    check(store.slowdown_stats(entry)==measured&&store.legacy_entries().empty());
-    check(!store.slowdown_stats(copied.inspect(0,false)));
-    fs::copy_file(meta,copy_dir/meta.filename());
-    check(copied.load(0)==run&&copied.slowdown_stats(copied.inspect(0,false))==measured);
-    fs::copy_file(store.path(0),store.path(1));
-    check(store.slowdown_stats(store.inspect(1,false))==measured);
-    fs::rename(store.path(1),rep_dir/"renamed.rep");
-    const auto loose=store.legacy_entries();
-    check(loose.size()==1&&store.slowdown_stats(loose.front())==measured);
-    fs::rename(rep_dir/"renamed.rep",store.path(2));
-    check(store.slowdown_stats(store.inspect(2,false))==measured);
+    auto measured_run=run;measured_run.slowdown=measured;
+    check(get(rep,8,2)==slowdown_version&&rep.size()==encode(run).size()+16&&store.load(0)==measured_run);
+    check(store.inspect(0,false).listing->slowdown==measured);
+    check(std::distance(fs::directory_iterator(rep_dir),fs::directory_iterator{})==1);
+    fs::copy_file(store.path(0),copied.path(1));
+    check(copied.load(1)==measured_run&&copied.slowdown_stats(copied.inspect(1,false))==measured);
+    fs::rename(copied.path(1),copy_dir/"renamed.rep");
+    const auto loose=copied.legacy_entries();
+    check(loose.size()==1&&copied.slowdown_stats(loose.front())==measured);
 
-    // A valid REP with the same listing but different recorded input needs its own SHA.
+    const auto confirmed=store.inspect(0);
+    check(store.save(0,run,nullptr,zero)==ReplaySlotSaveResult::NeedsConfirmation);
+    check(store.save(0,run,confirmed,zero)==ReplaySlotSaveResult::Saved);
+    check(store.load(0).slowdown==zero&&store.slowdown_stats(store.inspect(0,false))==zero);
+    check(!store.slowdown_stats(confirmed)&&store.save(0,run,confirmed,measured)==ReplaySlotSaveResult::Changed);
+    check(store.save(3,run,nullptr,measured)==ReplaySlotSaveResult::Saved);
+    for(const auto &item:fs::directory_iterator(rep_dir))check(item.path().extension()==".rep");
+#ifdef _WIN32
+    // Independent fixture matching the old sidecar layout.
+    const auto old_rep=read_file(copied.path(0));
+    const auto digest=replay_digest(old_rep);
+    check(digest.has_value());
+    const auto meta=slowdown_path(copy_dir,*digest);
+    Bytes legacy_stats{'S','O','E','W','S','L','O','W'};
+    put(legacy_stats,1,2);put(legacy_stats,0,2);
+    legacy_stats.insert(legacy_stats.end(),digest->begin(),digest->end());
+    put(legacy_stats,measured.active_ms,8);put(legacy_stats,measured.lost_ms,8);
+    put(legacy_stats,slowdown_crc(legacy_stats),4);
+    write(meta,legacy_stats);
+    check(copied.load(0)==run&&copied.slowdown_stats(copied.inspect(0,false))==measured);
     auto changed=run;changed.events[0].input=Bomb;
     const auto changed_rep=encode(changed);
-    const auto changed_digest=replay_digest(changed_rep);
-    check(changed_digest&&changed_digest!=digest&&listing(changed_rep)==listing(rep));
-    check(store.save(0,changed,nullptr,zero)==ReplaySlotSaveResult::NeedsConfirmation);
-    const auto wrong_meta=slowdown_path(rep_dir,*changed_digest);
-    check(!fs::exists(wrong_meta));
-    write(store.path(0),changed_rep);
-    write(wrong_meta,meta_bytes);
-    check(store.load(0)==changed&&!store.slowdown_stats(store.inspect(0,false))&&!store.slowdown_stats(entry));
-    check(store.slowdown_stats(store.inspect(2,false))==measured);
-    const auto confirmed=store.inspect(0);
-    check(store.save(0,changed,confirmed,zero)==ReplaySlotSaveResult::Saved);
-    check(store.slowdown_stats(store.inspect(0,false))==zero&&read_file(store.path(0))==changed_rep);
-    check(store.slowdown_stats(confirmed)==zero);
-    const auto before_replace=store.inspect(2);
-    write(store.path(2),changed_rep);
-    check(!store.slowdown_stats(before_replace));
-    check(store.save(2,run,before_replace,measured)==ReplaySlotSaveResult::Changed);
-    write(store.path(2),rep);
-
-    const auto assert_unrecorded=[&](const Bytes &bad){
-        write(meta,bad);
-        check(!store.slowdown_stats(store.inspect(2,false))&&store.load(2)==run);
-    };
-    auto bad=meta_bytes;bad[52]^=1;assert_unrecorded(bad); // Valid-looking count, incorrect CRC.
-    bad=meta_bytes;bad.pop_back();assert_unrecorded(bad);
-    bad=meta_bytes;bad.resize(1024*1024);assert_unrecorded(bad);
-    const auto reseal=[](Bytes &bytes){bytes.resize(60);put(bytes,slowdown_crc(bytes),4);};
-    for(const auto at:{0,8,10,12}){bad=meta_bytes;bad[at]^=2;reseal(bad);assert_unrecorded(bad);}
-    assert_unrecorded(encode_slowdown(*digest,{0,0}));
-    assert_unrecorded(encode_slowdown(*digest,{100,101}));
-    fs::remove(meta);
-    check(!store.slowdown_stats(store.inspect(2,false)));
-    fs::create_directory(meta); // Cannot atomically replace a directory with a sidecar.
-    check(store.save(3,run,nullptr,measured)==ReplaySlotSaveResult::Saved);
-    check(read_file(store.path(3))==rep&&store.load(3)==run&&!store.slowdown_stats(store.inspect(3,false)));
-    for(const auto &item:fs::directory_iterator(rep_dir))check(item.path().extension()!=".tmp");
+    check(listing(changed_rep)==listing(old_rep));
+    write(copied.path(0),changed_rep);
+    const auto wrong_digest=replay_digest(changed_rep);
+    check(wrong_digest&&wrong_digest!=digest);
+    write(slowdown_path(copy_dir,*wrong_digest),legacy_stats);
+    check(!copied.slowdown_stats(copied.inspect(0,false)));
+    write(copied.path(0),old_rep);
+    legacy_stats[52]^=1;write(meta,legacy_stats);
+    check(copied.load(0)==run&&!copied.slowdown_stats(copied.inspect(0,false)));
+#endif
     auto invalid_stats=run;invalid_stats.name="INVALID";
     check(store.save(6,invalid_stats,nullptr,ReplaySlowdownStats{10,11})==ReplaySlotSaveResult::Saved);
     check(store.load(6)==invalid_stats&&!store.slowdown_stats(store.inspect(6,false)));
@@ -293,7 +280,10 @@ void slowdown_sidecar(const std::filesystem::path &base){
         check(store.save(slot,practice,nullptr,measured)==ReplaySlotSaveResult::Saved);
         check(copied.save(slot,practice)==ReplaySlotSaveResult::Saved);
         const auto bytes=read_file(store.path(slot));
-        check(get(bytes,8,2)==slot&&bytes==read_file(copied.path(slot))&&store.load(slot)==practice);
+        const auto old_bytes=read_file(copied.path(slot));
+        check(get(old_bytes,8,2)==slot&&copied.load(slot)==practice);
+        practice.slowdown=measured;
+        check(get(bytes,8,2)==slowdown_version&&bytes.size()==old_bytes.size()+16&&store.load(slot)==practice);
         check(store.slowdown_stats(store.inspect(slot,false))==measured&&!copied.slowdown_stats(copied.inspect(slot,false)));
     }
 }
@@ -302,11 +292,7 @@ void slowdown_sidecar(const std::filesystem::path &base){
 int main(int argc,char **argv){
     try{
         browser();legacy_browser();protected_slots();name_grid();save_flows();
-#ifdef _WIN32
-        slowdown_sidecar(argc>1?std::filesystem::path(argv[1]):std::filesystem::current_path());
-#else
-        (void)argc;(void)argv;
-#endif
+        slowdown_files(argc>1?std::filesystem::path(argv[1]):std::filesystem::current_path());
     }
     catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}
     std::cout<<"Replay menu: "<<checks<<" checks\n";

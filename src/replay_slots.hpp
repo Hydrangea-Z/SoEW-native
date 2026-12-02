@@ -14,10 +14,6 @@
 namespace soew {
 enum class ReplaySlotStatus {Empty,Ready,Corrupt};
 enum class ReplaySlotSaveResult {Saved,NeedsConfirmation,Changed};
-struct ReplaySlowdownStats {
-    std::uint64_t active_ms=0,lost_ms=0;
-    bool operator==(const ReplaySlowdownStats&) const=default;
-};
 class ReplaySlotStore;
 struct ReplaySlotEntry {
     ReplaySlotStatus status=ReplaySlotStatus::Empty;
@@ -164,22 +160,12 @@ inline fs::path slowdown_path(const fs::path &dir,const ReplayDigest &digest){
     for(const auto byte:digest){filename+=hex[byte>>4];filename+=hex[byte&0x0f];}
     return dir/(filename+".slowdown");
 }
-inline bool valid_slowdown(ReplaySlowdownStats stats){return stats.active_ms&&stats.lost_ms<=stats.active_ms;}
-// Version 1: magic, u16 version, u16 reserved, SHA-256 of REP, two u64
-// millisecond counts, CRC32 of the preceding bytes. Integers are little-endian.
+// Legacy sidecar (read only): magic, u16 version, u16 reserved, SHA-256 of
+// REP, two u64 millisecond counts, CRC32. Integers are little-endian.
 inline constexpr std::array<std::uint8_t,8> slowdown_magic={'S','O','E','W','S','L','O','W'};
 inline constexpr std::size_t slowdown_size=64;
 inline std::uint32_t slowdown_crc(std::span<const std::uint8_t> bytes){
     return static_cast<std::uint32_t>(crc32(0,bytes.data(),static_cast<uInt>(bytes.size())));
-}
-inline native_replay_detail::Bytes encode_slowdown(const ReplayDigest &digest,ReplaySlowdownStats stats){
-    using native_replay_detail::put;
-    native_replay_detail::Bytes bytes(slowdown_magic.begin(),slowdown_magic.end());
-    put(bytes,1,2);put(bytes,0,2);
-    bytes.insert(bytes.end(),digest.begin(),digest.end());
-    put(bytes,stats.active_ms,8);put(bytes,stats.lost_ms,8);
-    put(bytes,slowdown_crc(bytes),4);
-    return bytes;
 }
 inline std::optional<ReplaySlowdownStats> read_slowdown(const fs::path &path,const ReplayDigest &digest){
     using native_replay_detail::get;
@@ -193,7 +179,7 @@ inline std::optional<ReplaySlowdownStats> read_slowdown(const fs::path &path,con
        !std::equal(digest.begin(),digest.end(),bytes.begin()+12)||
        get(bytes,60,4)!=slowdown_crc(std::span(bytes).first(60)))return {};
     const ReplaySlowdownStats stats{get(bytes,44,8),get(bytes,52,8)};
-    return valid_slowdown(stats)?std::optional{stats}:std::nullopt;
+    return stats.valid()?std::optional{stats}:std::nullopt;
 }
 }
 
@@ -264,6 +250,7 @@ public:
             const auto bytes=native_replay_detail::read_file(entry.path);
             // Validate exactly the bytes being hashed, not a separate read of the REP.
             if(entry.snapshot_?*entry.snapshot_!=bytes:native_replay_detail::listing(bytes)!=*entry.listing)return {};
+            if(entry.listing->slowdown)return entry.listing->slowdown;
             const auto digest=replay_digest(bytes);
             if(digest)return read_slowdown(slowdown_path(dir_,*digest),*digest);
         }catch(const std::exception&){} // Missing or unreadable metadata is not a replay error.
@@ -279,7 +266,12 @@ public:
             if(!confirmed)return ReplaySlotSaveResult::NeedsConfirmation;
         }
         if(!run.summary)throw std::runtime_error("Only a finalized SoEW replay can be saved to a slot");
-        const auto bytes=native_replay_detail::encode(run);
+        const auto bytes=[&]{
+            if(!slowdown||!slowdown->valid())return native_replay_detail::encode(run);
+            auto recording=run;
+            recording.slowdown=slowdown;
+            return native_replay_detail::encode(recording);
+        }();
         fs::create_directories(dir_);
         const WriteLock lock(dir_);
         if(!same_target(inspect(slot,before.status!=ReplaySlotStatus::Empty),before))return ReplaySlotSaveResult::Changed;
@@ -287,12 +279,6 @@ public:
         if(!same_target(inspect(slot,before.status!=ReplaySlotStatus::Empty),before))return ReplaySlotSaveResult::Changed;
         if(before.status==ReplaySlotStatus::Empty)native_replay_detail::publish(pending.file(),before.path);
         else replace(pending.file(),before.path);
-        if(slowdown&&valid_slowdown(*slowdown))try{
-            if(const auto digest=replay_digest(bytes)){
-                const PendingFile metadata(dir_,encode_slowdown(*digest,*slowdown));
-                replace(metadata.file(),slowdown_path(dir_,*digest));
-            }
-        }catch(const std::exception&){} // The REP is already safely published.
         return ReplaySlotSaveResult::Saved;
     }
     ReplaySlotSaveResult save(std::size_t slot,const NativeReplay &run,const ReplaySlotEntry &confirmed,

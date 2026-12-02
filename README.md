@@ -81,6 +81,13 @@ kind of comparison on one route for each shot type (53,664 gameplay ticks in
 total). These checks do not establish pixel-for-pixel parity or cover every
 route. Existing recordings retain the rules they were recorded with.
 
+New recordings with measured slowdown store the statistic in the `.rep` file
+(replay format v6). Copy or rename just that file to keep both the recording and
+its slowdown statistic. This build still reads v1–v5 and their matching legacy
+`.slowdown` files, if present; it does not rewrite or remove them. Builds that
+only support v1–v5 cannot open v6 recordings. Slowdown is informational and
+does not change replay playback timing or gameplay rules.
+
 ## Credits
 
 SoEW Native is maintained by Dr. Hydrangea Z ([Hydrangea-Z](https://github.com/Hydrangea-Z)).
