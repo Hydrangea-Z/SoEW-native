@@ -6,6 +6,7 @@
 #include <span>
 #include <cstdint>
 #include <cwchar>
+#include <deque>
 #include <stdexcept>
 namespace soew {
 struct Viewport { int x,y,w,h; };
@@ -24,22 +25,27 @@ inline WindowLayout layout_with_fps(int width,int height,bool crt,unsigned dpi){
     const int right=picture.x+picture.w,bottom=picture.y+picture.h-lift;
     return {picture,{right-w,bottom-h,right,bottom}};
 }
-class PresentationRate {
-    std::uint64_t start_=0,frames_=0;
-    unsigned tenths_=0;
-    bool started_=false;
+// Only executed ticks feed the meter. Use a rolling three-second average,
+// refreshed every quarter second with a monotonic microsecond timebase.
+class LogicRate {
+    struct Sample {std::uint64_t time,frames;};
+    std::deque<Sample> samples_;
+    std::uint64_t frames_=0,last_tick_=0;
+    unsigned hundredths_=0;
 public:
-    void reset(){*this={};}
-    void submitted(){if(started_)++frames_;}
-    unsigned tenths()const{return tenths_;}
+    bool reset(){const bool visible=hundredths_!=0;samples_.clear();frames_=last_tick_=0;hundredths_=0;return visible;}
+    void advanced(std::uint64_t now,unsigned count){if(count){frames_+=count;last_tick_=now;}}
+    unsigned hundredths()const{return hundredths_;}
     bool sample(std::uint64_t now){
-        if(!started_){started_=true;start_=now;return false;}
-        const auto elapsed=now-start_;
-        if(elapsed<500)return false;
-        const auto next=static_cast<unsigned>((frames_*10000+elapsed/2)/elapsed);
-        const bool changed=next!=tenths_;
-        tenths_=next;frames_=0;start_=now;
-        return changed;
+        if(!frames_||now-last_tick_>=750'000)return reset();
+        if(!samples_.empty()&&now-samples_.back().time<250'000)return false;
+        samples_.push_back({now,frames_});
+        while(samples_.size()>1&&now-samples_[1].time>=3'000'000)samples_.pop_front();
+        const auto elapsed=now-samples_.front().time;
+        if(elapsed<1'000'000)return false;
+        const auto next=static_cast<unsigned>(((frames_-samples_.front().frames)*100'000'000+elapsed/2)/elapsed);
+        const bool changed=next!=hundredths_;
+        hundredths_=next;return changed;
     }
 };
 // Window DC is touched ONLY by commit(). All clears/scaling happen offscreen.
@@ -82,10 +88,10 @@ public:
         BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=frame_w;info.bmiHeader.biHeight=-frame_h;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
         if(view_w&&view_h){const auto result=StretchDIBits(memory_,x,y,view_w,view_h,0,0,frame_w,frame_h,pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);if(result==int(GDI_ERROR)||result==0)throw std::runtime_error("Extra panel scaling failed");}
     }
-    void draw_fps(RECT box,unsigned tenths){
-        if(!memory_||!tenths||IsRectEmpty(&box))return;
+    void draw_fps(RECT box,unsigned hundredths){
+        if(!memory_||!hundredths||IsRectEmpty(&box))return;
         wchar_t text[32]{};
-        if(std::swprintf(text,32,L"%u.%u FPS",tenths/10,tenths%10)<0)return;
+        if(std::swprintf(text,32,L"%u.%02u FPS",hundredths/100,hundredths%100)<0)return;
         const int state=SaveDC(memory_);
         if(!state)return;
         IntersectClipRect(memory_,box.left,box.top,box.right,box.bottom);

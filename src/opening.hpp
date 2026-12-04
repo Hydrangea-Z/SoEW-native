@@ -22,7 +22,13 @@ struct RecordedHostTiming {
 // Replay's viewer control scales the number of due steps, not the clock or recorded input.
 namespace soew { inline constexpr unsigned replay_view_speed(bool held_z){return held_z?4u:1u;} }
 
-// Host presentation clock only, not a verified PC98 simulation scheduler.
+// Native PC-98 hardware cadence (ReC98 CONTRIBUTING.md). Keep fractional
+// retrace phase in integer units so rounding to milliseconds never drifts.
+inline constexpr std::uint64_t pc98_millihz=56'423, retrace_phase=1'000'000;
+inline constexpr std::uint64_t pc98_elapsed_ms(unsigned retraces){
+    return (retraces*retrace_phase+pc98_millihz-1)/pc98_millihz;
+}
+// Host pacing only: each granted step still consumes the same game/replay tick.
 struct PresentationClock {
     std::uint64_t last=0, remainder=0;
     bool initialized=false, running=false;
@@ -37,12 +43,12 @@ struct PresentationClock {
         if(sample)sample->active_ms=delta;
         // Discard long stalls instead of jumping through unseen animation frames.
         if(delta>250){if(sample)sample->lost_ms=delta;remainder=0;return 0;}
-        remainder+=delta;
-        const auto period=17u*std::clamp(slowdown,1u,3u);
+        remainder+=delta*pc98_millihz;
+        const auto period=retrace_phase*std::clamp(slowdown,1u,3u);
         const auto due=remainder/period;
         const auto steps=std::min<std::uint64_t>(8,due);
-        if(sample)sample->lost_ms=std::min(delta,(due-steps)*period);
-        remainder=steps==8?0:remainder-steps*period;
+        if(sample)sample->lost_ms=std::min(delta,((due-steps)*period+pc98_millihz/2)/pc98_millihz);
+        remainder%=period; // Even after discarding excess full steps, preserve fractional phase.
         return static_cast<unsigned>(steps);
     }
 };
@@ -65,13 +71,22 @@ inline unsigned test_opening(){
     for(unsigned i=0;i<Opening::end;++i){check(o.frame==i);check(o.exposed_columns()>=8&&o.exposed_columns()<=320);check(o.title_alpha()<=255);o.tick();}
     check(!o.active&&o.frame==122);o.tick();check(o.frame==122);
     o.restart();check(o.active&&o.frame==0);o.skip();check(!o.active);
-    PresentationClock clock;check(clock.advance(0,true)==0);check(clock.advance(16,true)==0);check(clock.advance(17,true)==1);
-    check(clock.advance(500,false)==0);check(clock.advance(10000,true)==0);check(clock.advance(10017,true)==1);
-    check(clock.advance(12000,true)==0);check(clock.advance(12017,true)==1);
-    check(clock.advance(1,true)==0);check(clock.advance(18,true)==1);
+    PresentationClock clock;check(clock.advance(0,true)==0);check(clock.advance(17,true)==0);check(clock.advance(18,true)==1);
+    check(clock.advance(500,false)==0);check(clock.advance(10000,true)==0);check(clock.advance(10018,true)==1);
+    check(clock.advance(12000,true)==0);check(clock.advance(12018,true)==1);
+    check(clock.advance(1,true)==0);check(clock.advance(19,true)==1);
     clock.reset(100);check(clock.advance(100,true,3)==0);
-    check(clock.advance(150,true,3)==0);check(clock.advance(151,true,3)==1);
-    clock.defer_batch(200);check(clock.advance(216,true)==0);check(clock.advance(217,true)==1);
+    check(clock.advance(153,true,3)==0);check(clock.advance(154,true,3)==1);
+    clock.defer_batch(200);check(clock.advance(217,true)==0);check(clock.advance(218,true)==1);
+    // One million milliseconds is exactly 56,423 retraces; jitter is not drift.
+    for(unsigned pace:{1u,2u,3u}){
+        clock.defer_batch(0);unsigned steps=0;
+        for(std::uint64_t now=0;now<1'000'000;){
+            now=std::min<std::uint64_t>(1'000'000,now+7+now%19);
+            steps+=clock.advance(now,true,pace);
+        }
+        check(steps==56'423/pace);
+    }
     for(unsigned i=0;i<100;++i){check(clock.advance(1000+i*1000,false)==0);check(clock.advance(1500+i*1000,true)==0);}
     PresentationClock observed,baseline;
     RecordedHostTiming timing;
@@ -82,14 +97,14 @@ inline unsigned test_opening(){
     };
     measure(0,true,1);measure(12,true,1);measure(34,true,1);
     check(timing.total.active_ms==34&&timing.total.lost_ms==0);
-    measure(204,true,1); // 10 due, 8 consumed.
-    check(timing.total.active_ms==204&&timing.total.lost_ms==34);
+    measure(204,true,1); // 10 due, 8 consumed; two native periods round to 35 ms.
+    check(timing.total.active_ms==204&&timing.total.lost_ms==35);
     measure(504,true,1);
-    check(timing.total.active_ms==504&&timing.total.lost_ms==334);
+    check(timing.total.active_ms==504&&timing.total.lost_ms==335);
     timing.boundary();measure(804,true,2); // Focus edge even without an inactive timer.
     measure(872,true,2);measure(974,true,3);
-    check(timing.total.active_ms==674&&timing.total.lost_ms==334);
-    measure(1500,false,1);measure(1900,true,1);measure(1917,true,1);
-    check(timing.total.active_ms==691&&timing.total.lost_ms==334);
+    check(timing.total.active_ms==674&&timing.total.lost_ms==335);
+    measure(1500,false,1);measure(1900,true,1);measure(1918,true,1);
+    check(timing.total.active_ms==692&&timing.total.lost_ms==335);
     return checks;
 }

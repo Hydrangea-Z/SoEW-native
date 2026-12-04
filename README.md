@@ -70,11 +70,12 @@ need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
   bundled here.
 * Original-style menus: two-column Options with the original fonts and colours,
   left/right value editing.
-* Enable **Options → More Info** for live presentation FPS. The small
-  transparent label sits just above the picture's bottom-right edge, leaving
-  the existing black borders untouched. It updates about twice a second and
-  stays hidden until there is a nonzero sample. It counts frames submitted to
-  the window, not simulation ticks or monitor refresh.
+* Enable **Options → More Info** for the actual logic rate. The small
+  transparent label sits above the picture's bottom-right edge without changing
+  the viewport. It measures executed logic steps with a rolling three-second
+  average, not window redraws or monitor refresh. It hides when idle.
+* Host timing follows the PC-98's nominal 56.423 Hz cadence. Existing replays
+  retain their original input sequence, rule revision, and state checks.
 * MIDI (TinySoundFont) or FM (98fmplayer through libth03) audio.
 
 This is a reimplementation, not a binary patch. With matched inputs and test
@@ -90,8 +91,10 @@ New recordings with measured slowdown store the statistic in the `.rep` file
 (replay format v6). Copy or rename just that file to keep both the recording and
 its slowdown statistic. This build still reads v1–v5 and their matching legacy
 `.slowdown` files, if present; it does not rewrite or remove them. Builds that
-only support v1–v5 cannot open v6 recordings. Slowdown is informational and
-does not change replay playback timing or gameplay rules.
+only support v1–v5 cannot open v6 recordings. New slowdown measurements use
+the 56.423 Hz host cadence and count unrecovered active gameplay time, not
+intentional in-game slowdowns. Existing statistics are displayed as recorded.
+The statistic does not drive playback or gameplay rules.
 
 ## Credits
 

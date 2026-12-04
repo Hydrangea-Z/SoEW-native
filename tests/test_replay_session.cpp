@@ -106,12 +106,12 @@ void replay_intro_speed(const fs::path &root){
     viewer.advance(17,false,replay_view_speed(true));
     viewer.advance(34,true,replay_view_speed(true));
     check(viewer.elapsed==0); // No background catch-up.
-    viewer.advance(51,true,replay_view_speed(true));
-    viewer.advance(68,true,replay_view_speed(false));
+    viewer.advance(34+pc98_elapsed_ms(1),true,replay_view_speed(true));
+    viewer.advance(34+pc98_elapsed_ms(2),true,replay_view_speed(false));
     check(viewer.elapsed==5);
     unsigned frames=0;
     for(;viewer.active();++frames){
-        const auto now=85+17*frames;
+        const auto now=34+pc98_elapsed_ms(3+frames);
         viewer.advance(now,true,replay_view_speed(true));
         ordinary.advance(now,true);
     }

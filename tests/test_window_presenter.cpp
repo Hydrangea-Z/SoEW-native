@@ -13,12 +13,18 @@ int main(){try{
                 layout.fps.bottom==v.y+v.h-MulDiv(8,dpi,96));
         }
     check(soew::layout_with_fps(800,600,true,96).picture.h==600); // An exact-fit image must not gain borders.
-    soew::PresentationRate rate;
-    check(!rate.sample(0));for(int i=0;i<28;++i)rate.submitted();
-    check(!rate.sample(499)&&rate.sample(500)&&rate.tenths()==560);
-    for(int i=0;i<30;++i)rate.submitted();
-    check(rate.sample(1100)&&rate.tenths()==500);
-    check(rate.sample(1600)&&rate.tenths()==0);rate.reset();check(!rate.sample(5000)&&rate.tenths()==0);
+    soew::LogicRate rate;
+    check(!rate.sample(0));
+    for(unsigned quarter=0;quarter<=24;++quarter){
+        const auto now=std::uint64_t(quarter)*250'000;
+        // Deliberately vary timer batches while maintaining 56 steps/sec overall.
+        rate.advanced(now,quarter%2?10:18);
+        rate.sample(now);
+        if(quarter<4)check(rate.hundredths()==0);
+        if(quarter>=12)check(rate.hundredths()==5600);
+    }
+    check(rate.sample(6'750'000)&&rate.hundredths()==0);
+    check(!rate.sample(8'000'000));
     HDC screen=GetDC(nullptr);if(!screen)throw std::runtime_error("No screen DC");HDC target=CreateCompatibleDC(screen);HBITMAP bitmap=CreateCompatibleBitmap(screen,800,600);auto original=SelectObject(target,bitmap);
     // GDI lazily initializes one process-cached stock object on first blit;
     // establish the leak baseline AFTER an identical warm-up lifecycle.

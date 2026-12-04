@@ -956,7 +956,7 @@ struct App {
     };
     std::optional<FidelityTitle> fidelity;
     bool fidelity_trial=false;
-    PresentationClock stage_clock; // host test cadence, NOT verified original scheduler
+    PresentationClock stage_clock; // Paces host delivery, not the replay state machine.
     AudioPreview audio;
     std::array<std::vector<std::byte>,15> songs,midi_songs;
     std::vector<std::byte> soundfont;
@@ -994,8 +994,15 @@ struct App {
     std::string score_error;
     Frame composed;
     soew::WindowPresenter presenter;
-    soew::PresentationRate presentation_rate;
-    unsigned timed_test_peak_fps_tenths=0;
+    soew::LogicRate logic_rate;
+    unsigned timed_test_peak_logic_rate=0;
+    void count_logic_frames(unsigned count){
+        if(menu.show_more_info&&count)logic_rate.advanced(logic_time_us(),count);
+    }
+    static std::uint64_t logic_time_us(){
+        using namespace std::chrono;
+        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    }
     bool menu_visible = true;
     std::wstring notice;
     const wchar_t* tr(const wchar_t* ja,const wchar_t* en,const wchar_t* hans=nullptr,const wchar_t* hant=nullptr) const { return soew::localized(menu.language,ja,en,hans,hant); }
@@ -2331,7 +2338,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const auto previous_settings=soew::Settings::from(app->menu);
                 const bool reset_options=was_options&&was_allowed&&(input&Menu::confirm)&&app->menu.option()==Menu::Option::Reset;
                 const int action=app->menu.update(input);
-                if(app->menu.show_more_info!=previous_settings.show_more_info)app->presentation_rate.reset();
+                if(app->menu.show_more_info!=previous_settings.show_more_info)app->logic_rate.reset();
                 if(app->fidelity&&was_shots!=app->menu.shot_screen){
                     auto &title=*app->fidelity;
                     title.clock.reset(GetTickCount64());
@@ -2373,7 +2380,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(w==PBT_APMSUSPEND||w==PBT_APMRESUMEAUTOMATIC||w==PBT_APMRESUMESUSPEND)app->recording_timing.boundary();
         break;
     case WM_SIZE: ++app->sizes;if(app->minimized!=(w==SIZE_MINIMIZED)){
-        app->presentation_rate.reset();
+        app->logic_rate.reset();
         app->recording_timing.boundary();
         if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());}
     }app->minimized=(w==SIZE_MINIMIZED);if(app->minimized)app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());InvalidateRect(hwnd, nullptr, FALSE);return 0;
@@ -2403,9 +2410,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         RECT client{}; GetClientRect(hwnd, &client);
         const auto layout=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd));
         const auto &view=layout.picture;
-        const RECT picture{view.x,view.y,view.x+view.w,view.y+view.h};
-        // Count only successful game-picture paints, not counter-only invalidations.
-        const bool paints_picture=app->menu.show_more_info&&!EqualRect(&ps.rcPaint,&layout.fps)&&RectVisible(dc,&picture);
         const auto lang=app->menu.language;
         const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
         const auto draw=[&](std::wstring_view text,int x,int y,std::uint32_t color,int max_width=640){display_text(app->composed,text,x,y,color,lang,max_width);};
@@ -2573,12 +2577,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         const auto prepared=[&]{
             const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentPrepare);
             if(!app->presenter.prepare(dc,client.right,client.bottom,frame.pixels,640,400,view.x,view.y,view.w,view.h))return false;
-            if(app->menu.show_more_info)app->presenter.draw_fps(layout.fps,app->presentation_rate.tenths());
+            if(app->menu.show_more_info)app->presenter.draw_fps(layout.fps,app->logic_rate.hundredths());
             return true;
         }();
         if(prepared){
             {const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentCommit);app->presenter.commit(dc);}
-            if(paints_picture&&!app->minimized)app->presentation_rate.submitted();
             if(app->host_perf)app->host_perf->submitted();
             app->last_paint_practice=app->practice_session&&!app->practice_visible;app->retry_probe.presented(*app);
         }
@@ -2671,8 +2674,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         }
         if(w==2){
             const auto now=GetTickCount64();
-            if(app->menu.show_more_info&&!app->minimized&&app->presentation_rate.sample(now)){
-                if(app->timed_test)app->timed_test_peak_fps_tenths=std::max(app->timed_test_peak_fps_tenths,app->presentation_rate.tenths());
+            if(app->menu.show_more_info&&!app->minimized&&app->logic_rate.sample(App::logic_time_us())){
+                if(app->timed_test)app->timed_test_peak_logic_rate=std::max(app->timed_test_peak_logic_rate,app->logic_rate.hundredths());
                 RECT client{};GetClientRect(hwnd,&client);
                 const auto box=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd)).fps;
                 if(!IsRectEmpty(&box))InvalidateRect(hwnd,&box,FALSE);
@@ -2784,7 +2787,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     if(!z_held&&app->z_input.blocked)app->z_input.event(false,shot_mode(*app));
                     if(!enabled||app->stage_scene->paused){app->z_input.clear();app->dialogue_hold.clear();app->mima_dialogue_tap.reset(z_held);}
                 }
-                unsigned iterations=0;
+                unsigned iterations=0,logic_frames=0;
                 {
                 const HostPerf::Span span(steps?app->host_perf.get():nullptr,HostPerf::Metric::Simulation);
                 for(unsigned i=0;i<steps&&app->stage_scene;++i){
@@ -2810,7 +2813,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             const auto event=soew::practice_replay_tick(*app->stage_scene,input,group,fast);
                             const auto samples=app->practice_session->samples();
                             app->practice_session->tick(*app->stage_scene,event.input,event.dialogue_group,event.dialogue_fast_forward);
-                            if(app->recorder&&app->practice_session->samples()!=samples&&!app->recorder->record(event))app->recorder.reset();
+                            const bool consumed=app->practice_session->samples()!=samples;
+                            logic_frames+=consumed;
+                            if(app->recorder&&consumed&&!app->recorder->record(event))app->recorder.reset();
                             if(app->practice_session->result()!=soew::PracticeSession::Result::Running){
                                 if(app->practice_session->simulation_error()){
                                     app->recorder.reset();
@@ -2826,6 +2831,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                             finalize_replay(*app);
                         }
                     }
+                    logic_frames+=step.consumed_tick;
                     if(step.status==soew::ReplayStepStatus::Failed){
                         app->stage_scene->invalidate_hitboxes();
                         std::cerr<<"Run step failed: "<<step.error<<'\n';
@@ -2857,6 +2863,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     }
                 }
                 }
+                app->count_logic_frames(logic_frames);
                 if(app->host_perf)app->host_perf->simulation_steps(iterations);
                 if(steps){
                     InvalidateRect(hwnd,nullptr,FALSE);
@@ -2932,6 +2939,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             for(unsigned i=0;i<score_steps;++i)if(app->score_animation.tick()){app->scores_visible=false;app->menu.selected=2;app->menu.allowed=false;app->notice.clear();caption(hwnd,*app);break;}
             if(score_steps)InvalidateRect(hwnd,nullptr,FALSE);
             const auto steps=app->clock.advance(now,enabled&&app->opening.active);
+            const auto opening_before=app->opening.frame;
             for(unsigned i=0;i<steps;++i){
                 app->opening.tick();
                 if(app->title_effect_phase==0&&app->opening.frame>=Opening::hold_end){
@@ -2945,6 +2953,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                     if(app->menu.music!=0)start_preview(*app,0);
                 }
             }
+            app->count_logic_frames(app->opening.frame-opening_before);
             if(steps)InvalidateRect(hwnd,nullptr,FALSE);
             // Permit normal first input after focus return only if no control is held.
             if(enabled&&!app->menu.allowed){
@@ -2963,9 +2972,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 if(!app->opening.active){
                     app->check(app->opening.frame==Opening::end);
                     app->check(app->timer_callbacks>10);
-                    app->check(app->timed_test_peak_fps_tenths>0);
+                    app->check(app->timed_test_peak_logic_rate>0);
                     std::cout<<"timed_opening_ms="<<elapsed<<" callbacks="<<app->timer_callbacks
-                             <<" peak_presented_fps="<<app->timed_test_peak_fps_tenths/10.0<<'\n';
+                             <<" peak_logic_fps="<<app->timed_test_peak_logic_rate/100.0<<'\n';
                     DestroyWindow(hwnd);
                 }
                 else if(now-app->test_started>10000){app->check(false);std::cout<<"timed_test_timeout foreground="<<enabled<<'\n';DestroyWindow(hwnd);}
