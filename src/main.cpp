@@ -52,14 +52,7 @@
 #include <set>
 
 namespace fs = std::filesystem;
-struct Viewport { int x, y, w, h; };
-Viewport fit(int w, int h, bool crt) {
-    if(w <= 0 || h <= 0) return {0, 0, 0, 0};
-    const int aw = crt ? 4 : 8, ah = crt ? 3 : 5;
-    int rw = w, rh = static_cast<int>(static_cast<long long>(w) * ah / aw);
-    if(rh > h) { rh = h; rw = static_cast<int>(static_cast<long long>(h) * aw / ah); }
-    return {(w - rw) / 2, (h - rh) / 2, rw, rh};
-}
+using soew::fit;
 std::vector<std::byte> read(const fs::path &path,std::size_t max_bytes=4*1024*1024) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if(!f) throw std::runtime_error("Missing asset: " + path.filename().string());
@@ -1001,6 +994,7 @@ struct App {
     std::string score_error;
     Frame composed;
     soew::WindowPresenter presenter;
+    soew::PresentationRate presentation_rate;
     bool menu_visible = true;
     std::wstring notice;
     const wchar_t* tr(const wchar_t* ja,const wchar_t* en,const wchar_t* hans=nullptr,const wchar_t* hant=nullptr) const { return soew::localized(menu.language,ja,en,hans,hant); }
@@ -2377,6 +2371,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(w==PBT_APMSUSPEND||w==PBT_APMRESUMEAUTOMATIC||w==PBT_APMRESUMESUSPEND)app->recording_timing.boundary();
         break;
     case WM_SIZE: ++app->sizes;if(app->minimized!=(w==SIZE_MINIMIZED)){
+        app->presentation_rate.reset();
         app->recording_timing.boundary();
         if(app->title_demo){title_demo_activity(*app);app->title_demo->clock.reset(GetTickCount64());}
     }app->minimized=(w==SIZE_MINIMIZED);if(app->minimized)app->mima_dialogue_tap.reset((GetAsyncKeyState('Z')&0x8000)!=0);app->clock.reset(GetTickCount64());app->score_clock.reset(GetTickCount64());InvalidateRect(hwnd, nullptr, FALSE);return 0;
@@ -2404,6 +2399,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if(!dc){app->failed=true;std::cerr<<"BeginPaint failed\n";PostMessageW(hwnd,WM_CLOSE,0,0);return 0;}
         try {
         RECT client{}; GetClientRect(hwnd, &client);
+        const auto layout=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd));
+        const auto &view=layout.picture;
+        const RECT picture{view.x,view.y,view.x+view.w,view.y+view.h};
+        RECT dirty_picture{};
+        // A counter-only invalidation may overlap the picture, but isn't a new game frame.
+        const bool paints_picture=!EqualRect(&ps.rcPaint,&layout.fps)&&IntersectRect(&dirty_picture,&ps.rcPaint,&picture);
         const auto lang=app->menu.language;
         const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
         const auto draw=[&](std::wstring_view text,int x,int y,std::uint32_t color,int max_width=640){display_text(app->composed,text,x,y,color,lang,max_width);};
@@ -2568,13 +2569,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         }
         }
         const auto &frame=app->composed;
-        const auto view=fit(client.right,client.bottom,app->crt);
         const auto prepared=[&]{
             const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentPrepare);
-            return app->presenter.prepare(dc,client.right,client.bottom,frame.pixels,640,400,view.x,view.y,view.w,view.h);
+            if(!app->presenter.prepare(dc,client.right,client.bottom,frame.pixels,640,400,view.x,view.y,view.w,view.h))return false;
+            app->presenter.draw_fps(layout.fps,app->presentation_rate.tenths());
+            return true;
         }();
         if(prepared){
             {const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentCommit);app->presenter.commit(dc);}
+            if(paints_picture&&!app->minimized)app->presentation_rate.submitted();
             if(app->host_perf)app->host_perf->submitted();
             app->last_paint_practice=app->practice_session&&!app->practice_visible;app->retry_probe.presented(*app);
         }
@@ -2667,6 +2670,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         }
         if(w==2){
             const auto now=GetTickCount64();
+            if(!app->minimized&&app->presentation_rate.sample(now)){
+                RECT client{};GetClientRect(hwnd,&client);
+                const auto box=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd)).fps;
+                if(!IsRectEmpty(&box))InvalidateRect(hwnd,&box,FALSE);
+            }
             ++app->timer_callbacks;
             if(!app->stage_scene||!app->gameplay_audio_enabled||app->practice_builder||app->practice_load||app->practice_audio_load)drain_gameplay_audio(*app);
             if(app->focused&&GetForegroundWindow()==hwnd&&practice_keys_released())app->practice_menu.update(0);
@@ -2980,7 +2988,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 for(const auto key : std::array<WPARAM, 5>{'1', '2', '3', VK_F2, VK_F2}) {
                     SendMessageW(hwnd, WM_KEYDOWN, key, 0);
                     InvalidateRect(hwnd, nullptr, FALSE); UpdateWindow(hwnd);
-                    RECT r{}; GetClientRect(hwnd, &r); auto v = fit(r.right, r.bottom, app->crt);
+                    RECT r{}; GetClientRect(hwnd, &r);
+                    const auto v=soew::layout_with_fps(r.right,r.bottom,app->crt,GetDpiForWindow(hwnd)).picture;
                     app->check(v.w > 0 && v.h > 0 && v.x >= 0 && v.y >= 0 && v.x + v.w <= r.right && v.y + v.h <= r.bottom);
                     GdiFlush(); DwmFlush();
                     const auto dc = GetDC(hwnd);
@@ -3877,6 +3886,12 @@ int wmain(int argc, wchar_t **argv) {
         if(!RegisterClassExW(&wc)) throw std::runtime_error("Window class registration failed");
         const auto hwnd = CreateWindowW(wc.lpszClassName, app.tr(L"東方封魔録",L"Story of Eastern Wonderland"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, nullptr, nullptr, wc.hInstance, &app);
         if(!hwnd) throw std::runtime_error("Window creation failed");
+        SendMessageW(hwnd,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(wc.hIcon));
+        SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(wc.hIconSm));
+        if(smoke){
+            app.check(SendMessageW(hwnd,WM_GETICON,ICON_BIG,0)==reinterpret_cast<LRESULT>(wc.hIcon));
+            app.check(SendMessageW(hwnd,WM_GETICON,ICON_SMALL,0)==reinterpret_cast<LRESULT>(wc.hIconSm));
+        }
         if(app.menu.fullscreen&&!set_fullscreen(hwnd,app,true)){
             app.menu.fullscreen=false;app.settings_warning="Could not start in fullscreen mode";
         }

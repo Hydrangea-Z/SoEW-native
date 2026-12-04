@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from build_standalone import LOCALE_FILES, MMDC_V1_HEADER, locale_payload, validate_checkpoint_soundfont
+from build_standalone import LOCALE_FILES, MMDC_V1_HEADER, locale_payload, validate_checkpoint_soundfont, validate_icon
 from pf_extract import decode
 from stage_locale import (
     CHINESE_COUNTS, CHINESE_LOCALES, CHINESE_PACK, CHINESE_ROWS, CONTINUE_TOKEN,
@@ -141,6 +142,24 @@ class ChinesePackTests(unittest.TestCase):
             (locale / CHINESE_PACK.upper()).write_bytes(self.pack)
             with self.assertRaises(RuntimeError):
                 locale_payload(locale)
+
+
+class StandaloneIconTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt' and os.getenv('SOEW_TEST_ICON_EXE'), 'requires a built Windows game')
+    def test_resource_matches_selected_ico_and_rejects_changed_image(self):
+        binary = Path(os.environ['SOEW_TEST_ICON_EXE'])
+        icon = Path(os.getenv('SOEW_TEST_ICON_FILE') or Path(__file__).resolve().parents[1] / 'src/app_icon.ico')
+        expected_count = int.from_bytes(icon.read_bytes()[4:6], 'little')
+        self.assertGreater(expected_count, 0)
+        self.assertEqual(validate_icon(binary, icon), expected_count)
+        with tempfile.TemporaryDirectory(dir=binary.parent) as directory:
+            modified = Path(directory) / 'different.ico'
+            raw = bytearray(icon.read_bytes())
+            image_start = int.from_bytes(raw[18:22], 'little')
+            raw[image_start + 40] ^= 1
+            modified.write_bytes(raw)
+            with self.assertRaisesRegex(RuntimeError, 'icon images do not match'):
+                validate_icon(binary, modified)
 
 
 class StandaloneCheckpointTests(unittest.TestCase):

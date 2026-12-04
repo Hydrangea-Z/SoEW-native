@@ -37,3 +37,13 @@ jobs:
       - name: Test
         shell: msys2 {0}
         run: ctest --test-dir build --output-on-failure
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Test standalone icon validation
+        shell: pwsh
+        env:
+          SOEW_TEST_ICON_EXE: build/SoEW.exe
+        run: python -B tests/test_baseline.py

@@ -3,6 +3,21 @@
 #include <vector>
 unsigned checks=0;void check(bool b){++checks;if(!b)throw std::runtime_error("Atomic presentation contract failed");}
 int main(){try{
+    for(const auto dpi:{96u,144u,192u})for(bool crt:{false,true})
+        for(const auto w:{80,320,640,800,1920})for(const auto h:{0,40,400,600,1080}){
+            const auto layout=soew::layout_with_fps(w,h,crt,dpi);
+            const auto v=layout.picture,base=soew::fit(w,h,crt);
+            check(v.x==base.x&&v.y==base.y&&v.w==base.w&&v.h==base.h);
+            if(IsRectEmpty(&layout.fps))continue;
+            check(layout.fps.left>=0&&layout.fps.top>=0&&layout.fps.right==w&&layout.fps.bottom==h);
+        }
+    check(soew::layout_with_fps(800,600,true,96).picture.h==600); // An exact-fit image must not gain borders.
+    soew::PresentationRate rate;
+    check(!rate.sample(0));for(int i=0;i<28;++i)rate.submitted();
+    check(!rate.sample(499)&&rate.sample(500)&&rate.tenths()==560);
+    for(int i=0;i<30;++i)rate.submitted();
+    check(rate.sample(1100)&&rate.tenths()==500);
+    check(rate.sample(1600)&&rate.tenths()==0);rate.reset();check(!rate.sample(5000)&&rate.tenths()==0);
     HDC screen=GetDC(nullptr);if(!screen)throw std::runtime_error("No screen DC");HDC target=CreateCompatibleDC(screen);HBITMAP bitmap=CreateCompatibleBitmap(screen,800,600);auto original=SelectObject(target,bitmap);
     // GDI lazily initializes one process-cached stock object on first blit;
     // establish the leak baseline AFTER an identical warm-up lifecycle.
@@ -24,6 +39,22 @@ int main(){try{
         for(int size:{320,640,512,800}){check(presenter.prepare(target,size,size,pixels,640,400,0,0,size,size));presenter.commit(target);GdiFlush();check(GetPixel(target,size/2,size/2)!=CLR_INVALID);}
     }
     GdiFlush();const auto final_count=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);std::cout<<"gdi_baseline="<<baseline<<" gdi_final="<<final_count<<'\n';check(final_count==baseline);
+    {
+        soew::WindowPresenter presenter;std::vector<std::uint32_t> pixels(640*400,0x315779);
+        for(bool crt:{false,true}){
+            const auto layout=soew::layout_with_fps(800,600,crt,96);
+            const auto v=layout.picture;
+            check(presenter.prepare(target,800,600,pixels,640,400,v.x,v.y,v.w,v.h));
+            presenter.draw_fps(layout.fps,560);presenter.commit(target);GdiFlush();
+            const auto game=RGB(49,87,121),background=crt?game:RGB(0,0,0);
+            for(int y:{v.y,v.y+v.h-1})check(GetPixel(target,v.x,y)==game);
+            check(GetPixel(target,layout.fps.left,layout.fps.top)==background);
+            unsigned ink=0;
+            for(int y=layout.fps.top;y<layout.fps.bottom;++y)for(int x=layout.fps.left;x<layout.fps.right;++x)
+                ink+=GetPixel(target,x,y)!=background;
+            check(ink>0&&ink<500);
+        }
+    }
     SelectObject(target,original);DeleteObject(bitmap);DeleteDC(target);ReleaseDC(nullptr,screen);
     std::cout<<"presenter_checks="<<checks<<" failures=0 offscreen_prepare_target_unchanged=true\n";return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

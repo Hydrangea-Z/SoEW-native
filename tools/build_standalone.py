@@ -93,6 +93,63 @@ def validate_imports(binary, tools, env):
     print(f"{binary.name} imports: {', '.join(names)}")
 
 
+def validate_icon(binary, icon):
+    """Compare every image in window icon group 101 to the selected ICO."""
+    raw = Path(icon).read_bytes()
+    if len(raw) < 6:
+        raise RuntimeError(f"Invalid ICO: {icon}")
+    reserved, kind, count = struct.unpack_from('<HHH', raw)
+    if reserved or kind != 1 or not count or 6 + 16 * count > len(raw):
+        raise RuntimeError(f"Invalid ICO: {icon}")
+    expected = []
+    for i in range(count):
+        width, height, colors, _, planes, bits, size, offset = struct.unpack_from('<BBBBHHII', raw, 6 + 16*i)
+        if not size or offset < 6 + 16 * count or offset + size > len(raw):
+            raise RuntimeError(f"Invalid ICO image: {icon}")
+        expected.append((width, height, colors, planes, bits, raw[offset:offset+size]))
+
+    api = ctypes.WinDLL('kernel32', use_last_error=True)
+    for name, args, result in (
+        ('LoadLibraryExW', [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD], wintypes.HMODULE),
+        ('FindResourceW', [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p], wintypes.HANDLE),
+        ('SizeofResource', [wintypes.HMODULE, wintypes.HANDLE], wintypes.DWORD),
+        ('LoadResource', [wintypes.HMODULE, wintypes.HANDLE], wintypes.HANDLE),
+        ('LockResource', [wintypes.HANDLE], ctypes.c_void_p),
+        ('FreeLibrary', [wintypes.HMODULE], wintypes.BOOL),
+    ):
+        fn = getattr(api, name)
+        fn.argtypes, fn.restype = args, result
+    # Map resource data only: never run the EXE or its imports during validation.
+    module = api.LoadLibraryExW(str(Path(binary).resolve()), None, 0x22)
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        def resource(name, kind):
+            handle = api.FindResourceW(module, name, kind)
+            size = api.SizeofResource(module, handle) if handle else 0
+            loaded = api.LoadResource(module, handle) if size else None
+            data = api.LockResource(loaded) if loaded else None
+            if not data:
+                raise RuntimeError(f"Missing icon resource {kind}/{name}: {binary}")
+            return ctypes.string_at(data, size)
+
+        group = resource(101, 14)  # IDI_SOEW_APP_ICON, RT_GROUP_ICON
+        if len(group) != 6 + 14 * count or struct.unpack_from('<HHH', group) != (0, 1, count):
+            raise RuntimeError(f"Window icon group does not match {icon}: {binary}")
+        actual = []
+        for i in range(count):
+            width, height, colors, _, planes, bits, size, image_id = struct.unpack_from('<BBBBHHIH', group, 6 + 14*i)
+            image = resource(image_id, 3)  # RT_ICON
+            if size != len(image):
+                raise RuntimeError(f"Invalid embedded icon image size: {binary}")
+            actual.append((width, height, colors, planes, bits, image))
+        if sorted(actual) != sorted(expected):
+            raise RuntimeError(f"Window icon images do not match {icon}: {binary}")
+    finally:
+        api.FreeLibrary(module)
+    return count
+
+
 def soundfont_notice(data):
     if hashlib.sha256(data).hexdigest() != SOUNDFONT_SHA:
         raise RuntimeError("Unexpected GeneralUser GS 1.44 SoundFont SHA-256")
@@ -245,13 +302,70 @@ def write_overlay(executable, files, mode):
     print(f"Packed {len(files)} files: {sum(len(data) for _, data in files):,} -> {data_size:,} bytes; package={digest.hex()}")
 
 
+def replace_package_app(base, app, icon, output):
+    """Keep the verified launcher, launch mode and packed assets of a local package."""
+    validate_icon(base, icon)
+    validate_icon(app, icon)
+    footer = struct.Struct('<8sQII32s')
+    record = struct.Struct('<HII32s')
+    if not footer.size <= base.stat().st_size <= 128 * 1024 * 1024:
+        raise RuntimeError('Unexpected base package size')
+    data = base.read_bytes()
+    magic, start, manifest_size, algorithm, digest = footer.unpack_from(data, len(data) - footer.size)
+    end = len(data) - footer.size
+    mstart = end - manifest_size
+    if (magic != b'SOEWEX01' or algorithm != ALGORITHM or not 16 <= manifest_size <= 256 * 1024
+            or not 4096 <= start < mstart or hashlib.sha256(data[start:end]).digest() != digest):
+        raise RuntimeError('Invalid base package overlay')
+    manifest = data[mstart:end]
+    magic, mode, count = struct.unpack_from('<8sII', manifest)
+    if magic != b'SOEWMF01' or mode not in MODES.values() or not 1 <= count <= 1024:
+        raise RuntimeError('Invalid base package manifest')
+    binary = app.read_bytes()
+    if not 0 < len(binary) <= MAX_FILE:
+        raise RuntimeError('Invalid replacement application size')
+    with Compressor() as compressor:
+        packed = compressor.compress(binary)
+    records = bytearray(manifest[:16])
+    payload = bytearray()
+    at, offset, replaced = 16, start, False
+    for _ in range(count):
+        if at+record.size > len(manifest):
+            raise RuntimeError('Truncated base package manifest')
+        name_size, raw_size, stored_size, _ = record.unpack_from(manifest, at)
+        next_at = at + record.size + name_size
+        if (not name_size or next_at > len(manifest) or not 0 < stored_size <= raw_size <= MAX_FILE
+                or offset + stored_size > mstart):
+            raise RuntimeError('Invalid base package entry bounds')
+        name = manifest[at+record.size:next_at]
+        if name == b'app/SoEW-Native.exe':
+            if replaced:
+                raise RuntimeError('Duplicate native application in base package')
+            records.extend(record.pack(name_size, len(binary), len(packed), hashlib.sha256(binary).digest()) + name)
+            payload.extend(packed)
+            replaced = True
+        else:
+            records.extend(manifest[at:next_at])
+            payload.extend(data[offset:offset+stored_size])
+        at, offset = next_at, offset+stored_size
+    if not replaced or at != len(manifest) or offset != mstart:
+        raise RuntimeError('Incomplete base package')
+    payload.extend(records)
+    seal = footer.pack(b'SOEWEX01', start, len(records), algorithm, hashlib.sha256(payload).digest())
+    with output.open('xb') as stream:
+        stream.write(data[:start]); stream.write(payload); stream.write(seal)
+    validate_icon(output, icon)
+    print(f'Updated application in mode {mode} package; preserved {count-1} other entries')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-app", type=Path, required=True, help="statically linked x64 SoEW native EXE")
-    parser.add_argument("--content", type=Path, required=True, help="prepared flat SoEW runtime asset directory")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--content", type=Path, help="prepared flat SoEW runtime asset directory")
+    source.add_argument("--base-package", type=Path, help="existing local standalone EXE whose launcher and assets will be retained")
     parser.add_argument("--output", type=Path, required=True, help="standalone .exe; parent must exist")
-    parser.add_argument("--icon", type=Path, default=ROOT / "src" / "app_icon.ico",
-                        help="local .ico matching native CMake SOEW_ICON_FILE; defaults to the neutral icon")
+    parser.add_argument("--icon", type=Path, help=".ico matching CMake SOEW_ICON_FILE; required when updating a base package")
     parser.add_argument("--th98port", type=Path, default=ROOT / "external/th98port",
                         help="th98port checkout used for third-party license files")
     parser.add_argument("--mingw-bin", type=Path, help="explicit MinGW-w64 bin directory (otherwise uses PATH or local tools)")
@@ -261,47 +375,58 @@ def main():
     args = parser.parse_args()
     if os.name != "nt":
         raise RuntimeError("Packaging requires Windows x64 and its Compression API")
-    app, content, output = (Path(os.path.abspath(p)) for p in (args.native_app, args.content, args.output))
+    app, output = args.native_app.absolute(), args.output.absolute()
+    content = args.content.absolute() if args.content else None
+    base = args.base_package.absolute() if args.base_package else None
     if not app.is_file() or is_reparse(app):
         raise RuntimeError(f"Native app must be a regular file: {app}")
-    if not content.is_dir() or is_reparse(content):
+    if content and (not content.is_dir() or is_reparse(content)):
         raise RuntimeError(f"Content must be a regular directory: {content}")
+    if base and (not base.is_file() or is_reparse(base) or not args.icon or args.slim_midi):
+        raise RuntimeError("Updating a package requires a regular base EXE and an explicit --icon; assets are unchanged")
     if output.suffix.casefold() != ".exe" or not output.parent.is_dir():
         raise RuntimeError(f"Output must be an .exe in an existing directory: {output}")
-    if output.resolve() == app.resolve() or output.resolve().is_relative_to(content.resolve()):
-        raise RuntimeError("Output cannot replace the input app or live inside the staged content")
+    if (output.resolve() == app.resolve() or (base and output.resolve() == base.resolve())
+            or (content and output.resolve().is_relative_to(content.resolve()))):
+        raise RuntimeError("Output cannot replace an input executable or live inside the staged content")
     if output.exists() and (not args.force or is_reparse(output)):
         raise RuntimeError(f"Output already exists: {output}")
-    icon = Path(os.path.abspath(args.icon))
+    icon = (args.icon or (ROOT / "src" / "app_icon.ico")).absolute()
     th98port = Path(os.path.abspath(args.th98port))
     if icon.suffix.casefold() != ".ico" or not icon.is_file() or is_reparse(icon):
         raise RuntimeError(f"Icon must be a regular .ico file: {icon}")
     tools, env = toolchain(args.mingw_bin)
     validate_imports(app, tools, env)
+    validate_icon(app, icon)
     with tempfile.TemporaryDirectory(prefix=".soew-package-", dir=output.parent) as directory:
         work = Path(directory)
         copied_app = work / "native.exe"
         shutil.copyfile(app, copied_app)
         subprocess.run([str(tools / "strip.exe"), "--strip-all", str(copied_app)], env=env, check=True)
-        files = payload_files(content, copied_app, th98port, args.slim_midi)
         launcher = work / "standalone.exe"
-        for name in ("app_icon.rc", "app_icon_resource.h"):
-            shutil.copyfile(ROOT / "src" / name, work / name)
-        shutil.copyfile(icon, work / "app_icon.ico")
-        icon_resource = work / "app_icon.o"
-        subprocess.run([str(tools / "windres.exe"), "--input=app_icon.rc", "--output-format=coff",
-                        "--output", icon_resource.name], cwd=work, env=env, check=True)
-        link_flags = ["-static", "-mwindows", "-municode", "-Wl,--no-insert-timestamp"]
-        manifest = tools.parent / "x86_64-w64-mingw32/lib/default-manifest.o"
-        if any(character.isspace() for character in str(tools)) and manifest.is_file():
-            # MinGW's default-manifest spec splits absolute paths at spaces.
-            shutil.copyfile(manifest, work / manifest.name)
-            link_flags.append("-B./")
-        subprocess.run([str(tools / "g++.exe"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Os", "-s",
-                        *link_flags, str(HERE / "standalone_launcher.cpp"), icon_resource.name, "-o", launcher.name,
-                        "-lcabinet", "-lbcrypt", "-lshell32", "-lole32", "-luuid"], cwd=work, env=env, check=True)
-        validate_imports(launcher, tools, env)
-        write_overlay(launcher, files, MODES[args.launch_mode])
+        if base:
+            replace_package_app(base, copied_app, icon, launcher)
+        else:
+            files = payload_files(content, copied_app, th98port, args.slim_midi)
+            for name in ("app_icon.rc", "app_icon_resource.h"):
+                shutil.copyfile(ROOT / "src" / name, work / name)
+            shutil.copyfile(icon, work / "app_icon.ico")
+            icon_resource = work / "app_icon.o"
+            subprocess.run([str(tools / "windres.exe"), "--input=app_icon.rc", "--output-format=coff",
+                            "--output", icon_resource.name], cwd=work, env=env, check=True)
+            link_flags = ["-static", "-mwindows", "-municode", "-Wl,--no-insert-timestamp"]
+            manifest = tools.parent / "x86_64-w64-mingw32/lib/default-manifest.o"
+            if any(character.isspace() for character in str(tools)) and manifest.is_file():
+                # MinGW's default-manifest spec splits absolute paths at spaces.
+                shutil.copyfile(manifest, work / manifest.name)
+                link_flags.append("-B./")
+            subprocess.run([str(tools / "g++.exe"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Os", "-s",
+                            *link_flags, str(HERE / "standalone_launcher.cpp"), icon_resource.name, "-o", launcher.name,
+                            "-lcabinet", "-lbcrypt", "-lshell32", "-lole32", "-luuid"], cwd=work, env=env, check=True)
+            validate_imports(launcher, tools, env)
+            validate_icon(launcher, icon)
+            validate_icon(copied_app, icon)
+            write_overlay(launcher, files, MODES[args.launch_mode])
         (os.replace if args.force else os.rename)(launcher, output)
     print(f"{output} ({output.stat().st_size:,} bytes; SHA-256 {hashlib.sha256(output.read_bytes()).hexdigest()})")
 

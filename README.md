@@ -70,6 +70,10 @@ need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
   bundled here.
 * Original-style menus: two-column Options with the original fonts and colours,
   left/right value editing.
+* Live presentation FPS in the bottom-right corner, updated about twice a
+  second. The small transparent label does not resize the picture or add a
+  border. It measures frames submitted to the window, not simulation ticks
+  or monitor refresh.
 * MIDI (TinySoundFont) or FM (98fmplayer through libth03) audio.
 
 This is a reimplementation, not a binary patch. With matched inputs and test
@@ -195,6 +199,14 @@ CMakeLists.txt   build entry point
 `tools/build_standalone.py` appends a compressed asset archive to the
 executable and prepends a launcher. This is meant for **private** builds:
 a package built that way contains original game data and must not be published.
+
+For a custom icon, configure the game with `-DSOEW_ICON_FILE=<icon.ico>` and
+pass the same file as `--icon` to the packager. The packager compares every
+image in the launcher and game icon groups to the selected ICO; mismatches
+stop the build. To update a local package without repacking its assets, use
+`--base-package <previous.exe> --native-app <SoEW.exe> --icon <icon.ico>`
+with a separate `--output` path. This preserves the launcher and launch mode
+and still runs the same icon checks. The repository ships only a neutral icon.
 
 ## License
 
