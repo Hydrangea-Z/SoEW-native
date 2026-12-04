@@ -70,10 +70,11 @@ need the English patch, a PC-98 emulator, or a SoundFont for the basic FM build.
   bundled here.
 * Original-style menus: two-column Options with the original fonts and colours,
   left/right value editing.
-* Live presentation FPS in the bottom-right corner, updated about twice a
-  second. The small transparent label does not resize the picture or add a
-  border. It measures frames submitted to the window, not simulation ticks
-  or monitor refresh.
+* Enable **Options → More Info** for live presentation FPS. The small
+  transparent label sits just above the picture's bottom-right edge, leaving
+  the existing black borders untouched. It updates about twice a second and
+  stays hidden until there is a nonzero sample. It counts frames submitted to
+  the window, not simulation ticks or monitor refresh.
 * MIDI (TinySoundFont) or FM (98fmplayer through libth03) audio.
 
 This is a reimplementation, not a binary patch. With matched inputs and test

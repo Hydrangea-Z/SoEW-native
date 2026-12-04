@@ -19,9 +19,10 @@ inline Viewport fit(int w,int h,bool crt){
 struct WindowLayout { Viewport picture; RECT fps; };
 inline WindowLayout layout_with_fps(int width,int height,bool crt,unsigned dpi){
     const auto picture=fit(width,height,crt);
-    const int h=MulDiv(22,dpi,96),w=MulDiv(96,dpi,96);
-    if(h<=0||w<=0||width<w||height<h)return {picture,{}};
-    return {picture,{width-w,height-h,width,height}};
+    const int h=MulDiv(22,dpi,96),w=MulDiv(96,dpi,96),lift=MulDiv(8,dpi,96);
+    if(h<=0||w<=0||picture.w<w||picture.h<h+lift)return {picture,{}};
+    const int right=picture.x+picture.w,bottom=picture.y+picture.h-lift;
+    return {picture,{right-w,bottom-h,right,bottom}};
 }
 class PresentationRate {
     std::uint64_t start_=0,frames_=0;
@@ -82,7 +83,7 @@ public:
         if(view_w&&view_h){const auto result=StretchDIBits(memory_,x,y,view_w,view_h,0,0,frame_w,frame_h,pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);if(result==int(GDI_ERROR)||result==0)throw std::runtime_error("Extra panel scaling failed");}
     }
     void draw_fps(RECT box,unsigned tenths){
-        if(!memory_||IsRectEmpty(&box))return;
+        if(!memory_||!tenths||IsRectEmpty(&box))return;
         wchar_t text[32]{};
         if(std::swprintf(text,32,L"%u.%u FPS",tenths/10,tenths%10)<0)return;
         const int state=SaveDC(memory_);

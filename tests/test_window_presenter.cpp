@@ -9,7 +9,8 @@ int main(){try{
             const auto v=layout.picture,base=soew::fit(w,h,crt);
             check(v.x==base.x&&v.y==base.y&&v.w==base.w&&v.h==base.h);
             if(IsRectEmpty(&layout.fps))continue;
-            check(layout.fps.left>=0&&layout.fps.top>=0&&layout.fps.right==w&&layout.fps.bottom==h);
+            check(layout.fps.left>=v.x&&layout.fps.top>=v.y&&layout.fps.right==v.x+v.w&&
+                layout.fps.bottom==v.y+v.h-MulDiv(8,dpi,96));
         }
     check(soew::layout_with_fps(800,600,true,96).picture.h==600); // An exact-fit image must not gain borders.
     soew::PresentationRate rate;
@@ -46,7 +47,8 @@ int main(){try{
             const auto v=layout.picture;
             check(presenter.prepare(target,800,600,pixels,640,400,v.x,v.y,v.w,v.h));
             presenter.draw_fps(layout.fps,560);presenter.commit(target);GdiFlush();
-            const auto game=RGB(49,87,121),background=crt?game:RGB(0,0,0);
+            const auto game=RGB(49,87,121),background=game;
+            if(!crt)check(GetPixel(target,799,599)==RGB(0,0,0));
             for(int y:{v.y,v.y+v.h-1})check(GetPixel(target,v.x,y)==game);
             check(GetPixel(target,layout.fps.left,layout.fps.top)==background);
             unsigned ink=0;

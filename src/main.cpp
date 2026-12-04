@@ -995,6 +995,7 @@ struct App {
     Frame composed;
     soew::WindowPresenter presenter;
     soew::PresentationRate presentation_rate;
+    unsigned timed_test_peak_fps_tenths=0;
     bool menu_visible = true;
     std::wstring notice;
     const wchar_t* tr(const wchar_t* ja,const wchar_t* en,const wchar_t* hans=nullptr,const wchar_t* hant=nullptr) const { return soew::localized(menu.language,ja,en,hans,hant); }
@@ -2330,6 +2331,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const auto previous_settings=soew::Settings::from(app->menu);
                 const bool reset_options=was_options&&was_allowed&&(input&Menu::confirm)&&app->menu.option()==Menu::Option::Reset;
                 const int action=app->menu.update(input);
+                if(app->menu.show_more_info!=previous_settings.show_more_info)app->presentation_rate.reset();
                 if(app->fidelity&&was_shots!=app->menu.shot_screen){
                     auto &title=*app->fidelity;
                     title.clock.reset(GetTickCount64());
@@ -2402,9 +2404,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         const auto layout=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd));
         const auto &view=layout.picture;
         const RECT picture{view.x,view.y,view.x+view.w,view.y+view.h};
-        RECT dirty_picture{};
-        // A counter-only invalidation may overlap the picture, but isn't a new game frame.
-        const bool paints_picture=!EqualRect(&ps.rcPaint,&layout.fps)&&IntersectRect(&dirty_picture,&ps.rcPaint,&picture);
+        // Count only successful game-picture paints, not counter-only invalidations.
+        const bool paints_picture=app->menu.show_more_info&&!EqualRect(&ps.rcPaint,&layout.fps)&&RectVisible(dc,&picture);
         const auto lang=app->menu.language;
         const auto tr=[&](const wchar_t* ja,const wchar_t* en,const wchar_t* hans,const wchar_t* hant){return soew::localized(lang,ja,en,hans,hant);};
         const auto draw=[&](std::wstring_view text,int x,int y,std::uint32_t color,int max_width=640){display_text(app->composed,text,x,y,color,lang,max_width);};
@@ -2572,7 +2573,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         const auto prepared=[&]{
             const HostPerf::Span span(app->host_perf.get(),HostPerf::Metric::PresentPrepare);
             if(!app->presenter.prepare(dc,client.right,client.bottom,frame.pixels,640,400,view.x,view.y,view.w,view.h))return false;
-            app->presenter.draw_fps(layout.fps,app->presentation_rate.tenths());
+            if(app->menu.show_more_info)app->presenter.draw_fps(layout.fps,app->presentation_rate.tenths());
             return true;
         }();
         if(prepared){
@@ -2670,7 +2671,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         }
         if(w==2){
             const auto now=GetTickCount64();
-            if(!app->minimized&&app->presentation_rate.sample(now)){
+            if(app->menu.show_more_info&&!app->minimized&&app->presentation_rate.sample(now)){
+                if(app->timed_test)app->timed_test_peak_fps_tenths=std::max(app->timed_test_peak_fps_tenths,app->presentation_rate.tenths());
                 RECT client{};GetClientRect(hwnd,&client);
                 const auto box=soew::layout_with_fps(client.right,client.bottom,app->crt,GetDpiForWindow(hwnd)).fps;
                 if(!IsRectEmpty(&box))InvalidateRect(hwnd,&box,FALSE);
@@ -2958,7 +2960,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 const auto elapsed=now-app->test_started;
                 if(app->test_phase==0&&elapsed>=300){app->pause_frame=app->opening.frame;SendMessageW(hwnd,WM_ENTERSIZEMOVE,0,0);app->test_phase=1;}
                 if(app->test_phase==1&&elapsed>=600){app->check(app->opening.frame==app->pause_frame);SendMessageW(hwnd,WM_EXITSIZEMOVE,0,0);app->test_phase=2;}
-                if(!app->opening.active){app->check(app->opening.frame==Opening::end);app->check(app->timer_callbacks>10);std::cout<<"timed_opening_ms="<<now-app->test_started<<" callbacks="<<app->timer_callbacks<<'\n';DestroyWindow(hwnd);}
+                if(!app->opening.active){
+                    app->check(app->opening.frame==Opening::end);
+                    app->check(app->timer_callbacks>10);
+                    app->check(app->timed_test_peak_fps_tenths>0);
+                    std::cout<<"timed_opening_ms="<<elapsed<<" callbacks="<<app->timer_callbacks
+                             <<" peak_presented_fps="<<app->timed_test_peak_fps_tenths/10.0<<'\n';
+                    DestroyWindow(hwnd);
+                }
                 else if(now-app->test_started>10000){app->check(false);std::cout<<"timed_test_timeout foreground="<<enabled<<'\n';DestroyWindow(hwnd);}
             }
             return 0;
@@ -3899,7 +3908,10 @@ int wmain(int argc, wchar_t **argv) {
         if(smoke && !SetTimer(hwnd, 1, 200, nullptr)) throw std::runtime_error("Test timer failed");
         app.score_timed_test=score_timed_test;
         app.timed_test=timed_test;app.test_started=GetTickCount64();app.clock.reset(app.test_started);
-        if(timed_test){SetWindowPos(hwnd,HWND_TOPMOST,20,20,1000,700,SWP_SHOWWINDOW);SetForegroundWindow(hwnd);SetFocus(hwnd);}
+        if(timed_test){
+            app.menu.set_option(Menu::Option::MoreInfo,1);
+            SetWindowPos(hwnd,HWND_TOPMOST,20,20,1000,700,SWP_SHOWWINDOW);SetForegroundWindow(hwnd);SetFocus(hwnd);
+        }
 #ifdef SOEW_ENDING_FIXTURE
         if(app.ending_fixture){
             auto &fixture=*app.ending_fixture;
